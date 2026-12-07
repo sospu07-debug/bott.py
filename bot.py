@@ -61,11 +61,40 @@ TURSO_HTTP_URL = "https://instaa-yyya.aws-eu-central-1.turso.io"
 TURSO_TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3OTUxMDcyNTIsImlkIjoiMDFhMWY0YmEtY2EwMS03YjZhLThmNzMtOGE2ZmU1ZDYwOTNmIiwia2lkIjoiYXM2TGhDY2J0azZ3c2hJanpzWjZvS0xldU4xQWdKcXlYNUlTYl9ITFhDZyIsInJpZCI6ImQ0NWQ3NTQzLWVjNjQtNDBhZS1hOTg1LThkOWUwNTI5MDhlNyJ9.HfJK7DlEDgc4AM1_vu_Ps6cCtXsDMZYdRzIBPQpYaKBVbdJDMOZi9RvyWSDchNbGM8aHU3mrPmaL1nm7TrTNDw"
 TELEGRAM_TOKEN = "9258786477:AAFGTfMlcgRBn4AFNS_nL6oGlo3tXeoNV40"
 RATE = 0.75
+RATE_UPDATED_AT = None
 AMMAN_TZ = timezone(timedelta(hours=3))
 
 
 def now_amman():
     return datetime.now(AMMAN_TZ)
+
+
+def refresh_exchange_rate():
+    """تحديث سعر الدولار مقابل الدينار من مصدر أسعار الصرف."""
+    global RATE, RATE_UPDATED_AT
+    try:
+        response = http_requests.get(
+            "https://open.er-api.com/v6/latest/USD",
+            timeout=12
+        )
+        response.raise_for_status()
+        payload = response.json()
+        new_rate = float(payload.get("rates", {}).get("JOD", 0))
+        if payload.get("result") != "success" or not (0.1 < new_rate < 2):
+            raise ValueError("سعر USD/JOD غير صالح")
+        RATE = new_rate
+        RATE_UPDATED_AT = now_amman()
+        print(">>> USD/JOD rate updated: {:.6f}".format(RATE), flush=True)
+        return True
+    except Exception as exc:
+        print(">>> Exchange rate update failed; keeping last rate: {}".format(repr(exc)), flush=True)
+        return False
+
+
+def _exchange_rate_updater():
+    while True:
+        refresh_exchange_rate()
+        threading.Event().wait(60)
 
 
 PRAYERS = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"]
@@ -1728,7 +1757,8 @@ def format_balances(user_id):
         ) +
         "-------------------\n"
         "الإجمالي بالدينار: {:.2f}\n".format(total_jod) +
-        "الإجمالي بالدولار: {:.2f}".format(total_usd)
+        "الإجمالي بالدولار: {:.2f}\n".format(total_usd) +
+        "سعر الدولار: 1 USD = {:.4f} JOD".format(RATE)
     )
 
 
@@ -4407,6 +4437,14 @@ def main():
     )
     health_thread.start()
     print(">>> Health check server starting on Render PORT", flush=True)
+
+    rate_thread = threading.Thread(
+        target=_exchange_rate_updater,
+        name="exchange-rate-updater",
+        daemon=True
+    )
+    rate_thread.start()
+    print(">>> USD/JOD exchange rate updater started (60s)", flush=True)
 
     if not TELEGRAM_TOKEN:
         raise RuntimeError(
