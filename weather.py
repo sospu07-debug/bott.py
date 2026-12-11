@@ -21,7 +21,7 @@ TZ = ZoneInfo("Asia/Amman")
 CACHE_SECONDS = 30 * 60
 TIMEOUT = (5, 18)
 RETRIES = 2
-USER_AGENT = os.getenv("WEATHER_USER_AGENT", "").strip()
+USER_AGENT = os.getenv(\n    "WEATHER_USER_AGENT",\n    "AmmanPersonalTelegramBot/1.0 (https://github.com/sospu07-debug/bott.py)"\n).strip()
 
 # Approximate district centroids and terrain heights (metres ASL).
 # Coordinates/elevations are representative, not official survey points.
@@ -50,7 +50,11 @@ def _get_json(url, params=None):
     for attempt in range(RETRIES):
         try:
             response = _session.get(url, params=params, timeout=TIMEOUT)
-            if response.status_code in (429, 500, 502, 503, 504):
+            # A 429 is a provider quota/rate-limit response: do not retry
+            # immediately and worsen the limit; let the next provider run.
+            if response.status_code == 429:
+                raise RuntimeError("HTTP 429: provider rate limit; switching to fallback")
+            if response.status_code in (500, 502, 503, 504):
                 response.raise_for_status()
             response.raise_for_status()
             data = response.json()
@@ -59,7 +63,7 @@ def _get_json(url, params=None):
             return data
         except Exception as exc:
             last = exc
-            if attempt + 1 < RETRIES:
+            if attempt + 1 < RETRIES and "429" not in str(exc):
                 time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(str(last or "Weather request failed"))
 
@@ -235,9 +239,11 @@ def get_weather(area="عمّان", force=False):
 
     if result is None:
         try:
-            if not USER_AGENT or "@" not in USER_AGENT:
+            if not USER_AGENT or not (
+                "@" in USER_AGENT or "http://" in USER_AGENT or "https://" in USER_AGENT
+            ):
                 raise RuntimeError(
-                    "اضبط WEATHER_USER_AGENT في Render مع اسم التطبيق وبريد تواصل صالح لاستخدام MET Norway"
+                    "يجب أن يحتوي WEATHER_USER_AGENT على بريد تواصل أو رابط تعريفي صالح"
                 )
             _session.headers.update({"User-Agent": USER_AGENT})
             url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
