@@ -1,0 +1,403 @@
+# -*- coding: utf-8 -*-
+"""Multi-source weather for Amman districts.
+
+Forecasts are model estimates, not station observations. Data are cached for
+30 minutes. Amman Weather's public About/Terms pages identify Open-Meteo and
+MET Norway as its forecast providers; this module uses those public APIs
+rather than scraping Amman Weather pages or private endpoints.
+"""
+import json
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import requests
+
+log = logging.getLogger("amman_weather")
+TZ = ZoneInfo("Asia/Amman")
+CACHE_SECONDS = 30 * 60
+TIMEOUT = (5, 18)
+RETRIES = 2
+USER_AGENT = os.getenv(
+    "WEATHER_USER_AGENT",
+    "AmmanPersonalTelegramBot/1.0 (weather forecast; contact: configure WEATHER_USER_AGENT)"
+)
+
+# Approximate district centroids and terrain heights (metres ASL).
+# Coordinates/elevations are representative, not official survey points.
+AREAS = {
+    "عمّان": (31.9539, 35.9106, 757),
+    "خلدا": (31.9955, 35.8510, 950),
+    "الجبيهة": (32.0250, 35.8970, 990),
+    "صويلح": (32.0350, 35.8310, 1050),
+    "تلاع العلي": (31.9990, 35.8720, 980),
+    "وسط البلد": (31.9516, 35.9340, 760),
+    "عبدون": (31.9360, 35.8880, 900),
+    "مرج الحمام": (31.8880, 35.8550, 900),
+    "طبربور": (32.0050, 35.9590, 900),
+}
+
+AREA_LABELS = list(AREAS)
+_cache = {}
+_cache_lock = threading.RLock()
+_session = requests.Session()
+_session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
+
+
+def _get_json(url, params=None):
+    last = None
+    for attempt in range(RETRIES):
+        try:
+            response = _session.get(url, params=params, timeout=TIMEOUT)
+            if response.status_code in (429, 500, 502, 503, 504):
+                response.raise_for_status()
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Unexpected weather response")
+            return data
+        except Exception as exc:
+            last = exc
+            if attempt + 1 < RETRIES:
+                time.sleep(1.0 * (attempt + 1))
+    raise RuntimeError(str(last or "Weather request failed"))
+
+
+def _stamp():
+    return datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def _weather_ar(code):
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return "غير محددة"
+    if code == 0: return "سماء صافية"
+    if code in (1, 2): return "غائم جزئياً"
+    if code == 3: return "غائم"
+    if code in (45, 48): return "ضباب"
+    if code in (51, 53, 55): return "رذاذ"
+    if code in (56, 57): return "رذاذ متجمد"
+    if code in (61, 63, 65): return "أمطار"
+    if code in (66, 67): return "مطر متجمد"
+    if code in (71, 73, 75, 77): return "ثلوج"
+    if code in (80, 81, 82): return "زخات مطر"
+    if code in (85, 86): return "زخات ثلج"
+    if code in (95, 96, 99): return "عواصف رعدية"
+    return "متغير"
+
+
+def _open_meteo(lat, lon, altitude, model="best_match"):
+    params = {
+        "latitude": lat, "longitude": lon, "elevation": altitude,
+        "timezone": "Asia/Amman", "forecast_days": 7,
+        "current": ",".join([
+            "temperature_2m", "relative_humidity_2m", "apparent_temperature",
+            "is_day", "precipitation", "rain", "showers", "weather_code",
+            "wind_speed_10m", "wind_direction_10m"
+        ]),
+        "hourly": ",".join([
+            "temperature_2m", "apparent_temperature", "relative_humidity_2m",
+            "precipitation_probability", "precipitation", "rain", "weather_code",
+            "wind_speed_10m", "wind_direction_10m"
+        ]),
+        "daily": ",".join([
+            "weather_code", "temperature_2m_max", "temperature_2m_min",
+            "sunrise", "sunset", "precipitation_sum",
+            "precipitation_probability_max", "wind_speed_10m_max"
+        ]),
+    }
+    if model != "best_match":
+        params["models"] = model
+    return _get_json("https://api.open-meteo.com/v1/forecast", params)
+
+
+def _from_open_meteo(data, area, source):
+    current = data.get("current") or {}
+    hourly = data.get("hourly") or {}
+    daily = data.get("daily") or {}
+    times = hourly.get("time") or []
+    now = datetime.now(TZ)
+    next_hours = []
+    for i, raw in enumerate(times):
+        try:
+            dt = datetime.fromisoformat(raw).replace(tzinfo=TZ) if "+" not in raw else datetime.fromisoformat(raw)
+            if dt < now:
+                continue
+            next_hours.append({
+                "time": dt.strftime("%H:%M"),
+                "temp": _at(hourly, "temperature_2m", i),
+                "rain_prob": _at(hourly, "precipitation_probability", i),
+                "rain_mm": _at(hourly, "precipitation", i),
+                "code": _at(hourly, "weather_code", i),
+            })
+            if len(next_hours) >= 24:
+                break
+        except Exception:
+            continue
+    days = []
+    for i, day in enumerate(daily.get("time") or []):
+        days.append({
+            "date": day,
+            "code": _at(daily, "weather_code", i),
+            "max": _at(daily, "temperature_2m_max", i),
+            "min": _at(daily, "temperature_2m_min", i),
+            "rain_mm": _at(daily, "precipitation_sum", i),
+            "rain_prob": _at(daily, "precipitation_probability_max", i),
+            "sunrise": _at(daily, "sunrise", i),
+            "sunset": _at(daily, "sunset", i),
+        })
+    today = days[0] if days else {}
+    return {
+        "area": area, "source": source, "fallback": source != "Open-Meteo Best Match",
+        "updated": _stamp(), "current": {
+            "temp": current.get("temperature_2m"),
+            "feels": current.get("apparent_temperature"),
+            "humidity": current.get("relative_humidity_2m"),
+            "wind": current.get("wind_speed_10m"),
+            "wind_dir": current.get("wind_direction_10m"),
+            "rain_mm": current.get("precipitation"),
+            "code": current.get("weather_code"),
+        },
+        "today": today, "days": days, "hours": next_hours,
+        "elevation": data.get("elevation"),
+    }
+
+
+def _at(mapping, key, index):
+    values = mapping.get(key) or []
+    return values[index] if index < len(values) else None
+
+
+def _from_metno(data, area):
+    series = (data.get("properties") or {}).get("timeseries") or []
+    if not series:
+        raise ValueError("MET Norway returned no forecast points")
+    now = datetime.now(timezone.utc)
+    future = []
+    for item in series:
+        instant = datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
+        if instant >= now:
+            details = item.get("data", {}).get("instant", {}).get("details", {})
+            next_data = item.get("data", {}).get("next_1_hours", {}).get("details", {})
+            summary = item.get("data", {}).get("next_1_hours", {}).get("summary", {})
+            future.append((instant, details, next_data, summary))
+    if not future:
+        raise ValueError("MET Norway returned no future forecast points")
+    instant, details, precip, summary = future[0]
+    symbol = summary.get("symbol_code", "")
+    rain_mm = precip.get("precipitation_amount")
+    # MET Norway does not provide the same daily extrema/sunrise fields in this product.
+    hours = []
+    for instant, d, p, s in future[:24]:
+        hours.append({
+            "time": instant.astimezone(TZ).strftime("%H:%M"),
+            "temp": d.get("air_temperature"),
+            "rain_prob": p.get("probability_of_precipitation"),
+            "rain_mm": p.get("precipitation_amount"),
+            "code": None,
+        })
+    return {
+        "area": area, "source": "MET Norway Locationforecast 2.0",
+        "fallback": True, "updated": _stamp(),
+        "current": {
+            "temp": details.get("air_temperature"),
+            "feels": None, "humidity": details.get("relative_humidity"),
+            "wind": details.get("wind_speed"),
+            "wind_dir": details.get("wind_from_direction"),
+            "rain_mm": rain_mm, "code": None, "symbol": symbol,
+        },
+        "today": {}, "days": [], "hours": hours,
+        "elevation": None,
+    }
+
+
+def get_weather(area="عمّان", force=False):
+    if area not in AREAS:
+        area = "عمّان"
+    with _cache_lock:
+        cached = _cache.get(area)
+        if cached and not force and time.time() - cached["cached_at"] < CACHE_SECONDS:
+            result = dict(cached["data"])
+            result["cache"] = True
+            return result
+
+    lat, lon, altitude = AREAS[area]
+    errors = []
+    result = None
+    try:
+        payload = _open_meteo(lat, lon, altitude, "best_match")
+        result = _from_open_meteo(payload, area, "Open-Meteo Best Match")
+    except Exception as exc:
+        errors.append("Open-Meteo: " + str(exc)[:180])
+        log.warning("Open-Meteo failed for %s: %s", area, exc)
+
+    if result is None:
+        try:
+            url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+            payload = _get_json(url, {"lat": round(lat, 4), "lon": round(lon, 4)})
+            result = _from_metno(payload, area)
+        except Exception as exc:
+            errors.append("MET Norway: " + str(exc)[:180])
+            log.warning("MET Norway failed for %s: %s", area, exc)
+
+    if result is None:
+        with _cache_lock:
+            cached = _cache.get(area)
+        if cached:
+            result = dict(cached["data"])
+            result["stale"] = True
+            result["errors"] = errors
+            return result
+        raise RuntimeError("تعذّر جلب الطقس من جميع المصادر: " + " | ".join(errors))
+
+    result["errors"] = errors
+    result["cache"] = False
+    with _cache_lock:
+        _cache[area] = {"cached_at": time.time(), "data": result}
+    return result
+
+
+def get_model_comparison(area="عمّان", force=False):
+    """Fetch independent ECMWF/ICON/GFS model forecasts for comparison."""
+    if area not in AREAS:
+        area = "عمّان"
+    lat, lon, altitude = AREAS[area]
+    models = [
+        ("ECMWF", "ecmwf_ifs"),
+        ("ICON", "icon_global"),
+        ("GFS", "ncep_gfs_global"),
+    ]
+    results, errors = [], []
+    for label, model in models:
+        try:
+            data = _open_meteo(lat, lon, altitude, model)
+            current = data.get("current") or {}
+            daily = data.get("daily") or {}
+            results.append({
+                "model": label,
+                "temp": current.get("temperature_2m"),
+                "high": _at(daily, "temperature_2m_max", 0),
+                "low": _at(daily, "temperature_2m_min", 0),
+                "rain": _at(daily, "precipitation_probability_max", 0),
+                "rain_mm": _at(daily, "precipitation_sum", 0),
+            })
+        except Exception as exc:
+            errors.append(label + ": " + str(exc)[:100])
+            log.warning("%s comparison unavailable: %s", label, exc)
+    temps = [x["temp"] for x in results if isinstance(x.get("temp"), (int, float))]
+    spread = round(max(temps) - min(temps), 1) if len(temps) >= 2 else None
+    return {"models": results, "spread": spread, "errors": errors, "updated": _stamp()}
+
+
+def _v(value, suffix="", digits=1):
+    if value is None:
+        return "—"
+    try:
+        return ("{:.%df}" % digits).format(float(value)) + suffix
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _direction(value):
+    if value is None:
+        return "—"
+    try:
+        names = ["شمال", "شمال شرقي", "شرق", "جنوب شرقي", "جنوب", "جنوب غربي", "غرب", "شمال غربي"]
+        return names[int((float(value) % 360 + 22.5) // 45) % 8]
+    except Exception:
+        return "—"
+
+
+def format_current(data):
+    c, today = data.get("current") or {}, data.get("today") or {}
+    flags = []
+    if data.get("fallback"): flags.append("مصدر احتياطي")
+    if data.get("stale"): flags.append("بيانات قديمة — لم يتم تحديثها")
+    if data.get("cache"): flags.append("من الذاكرة المؤقتة")
+    status = " · ".join(flags) if flags else "تحديث مباشر من المصدر"
+    condition = _weather_ar(c.get("code")) if c.get("code") is not None else (c.get("symbol") or "توقعات جوية")
+    lines = [
+        "🌤️ طقس " + data.get("area", "عمّان"),
+        "الحالة: " + condition,
+        "الحرارة: " + _v(c.get("temp"), "°"),
+        "المحسوسة: " + _v(c.get("feels"), "°"),
+        "العظمى / الصغرى: {} / {}".format(_v(today.get("max"), "°"), _v(today.get("min"), "°")),
+        "الرطوبة: " + _v(c.get("humidity"), "%", 0),
+        "الرياح: {} كم/س — {}".format(_v(c.get("wind"), "", 1), _direction(c.get("wind_dir"))),
+        "المطر الآن: " + _v(c.get("rain_mm"), " ملم"),
+        "احتمال المطر اليوم: " + _v(today.get("rain_prob"), "%", 0),
+        "كمية المطر المتوقعة اليوم: " + _v(today.get("rain_mm"), " ملم"),
+    ]
+    if today.get("sunrise"): lines.append("الشروق: " + str(today["sunrise"])[11:16])
+    if today.get("sunset"): lines.append("الغروب: " + str(today["sunset"])[11:16])
+    lines += [
+        "المصدر: " + data.get("source", "غير معروف"),
+        "آخر جلب: " + data.get("updated", "غير معروف"),
+        "الحالة: " + status,
+        "تنبيه: هذه توقعات نماذج وليست قياسات محطة رصد أو تحذيراً رسمياً.",
+    ]
+    return "\n".join(lines)
+
+
+def format_today_tomorrow(data):
+    days = data.get("days") or []
+    lines = ["📅 توقعات اليوم والغد — " + data.get("area", "عمّان")]
+    for label, item in zip(("اليوم", "الغد"), days[:2]):
+        lines.append(
+            "{}: {} | العظمى {}° / الصغرى {}° | المطر {}%، الكمية {} ملم".format(
+                label, _weather_ar(item.get("code")), _v(item.get("max")),
+                _v(item.get("min")), _v(item.get("rain_prob"), "%", 0),
+                _v(item.get("rain_mm"), " ملم")
+            )
+        )
+    if len(days) < 2:
+        lines.append("تفاصيل الأيام غير متاحة من المصدر الاحتياطي.")
+    return "\n".join(lines)
+
+
+def format_hours(data):
+    lines = ["🕒 الساعات الـ24 القادمة — " + data.get("area", "عمّان")]
+    for item in (data.get("hours") or [])[:24]:
+        lines.append(
+            "{} | {}° | مطر {}% · {} ملم".format(
+                item.get("time", "--:--"), _v(item.get("temp")),
+                _v(item.get("rain_prob"), "%", 0), _v(item.get("rain_mm"), " ملم")
+            )
+        )
+    return "\n".join(lines)
+
+
+def format_week(data):
+    lines = ["📅 توقعات 7 أيام — " + data.get("area", "عمّان")]
+    for item in (data.get("days") or [])[:7]:
+        lines.append(
+            "{} | {} | {}° / {}° | مطر {}% · {} ملم".format(
+                item.get("date", ""), _weather_ar(item.get("code")),
+                _v(item.get("max")), _v(item.get("min")),
+                _v(item.get("rain_prob"), "%", 0), _v(item.get("rain_mm"), " ملم")
+            )
+        )
+    if not data.get("days"):
+        lines.append("التفاصيل اليومية غير متاحة من المصدر الاحتياطي.")
+    return "\n".join(lines)
+
+
+def format_comparison(data):
+    lines = ["🧭 مقارنة النماذج (ليست متوسطاً مدمجاً)"]
+    for item in data.get("models", []):
+        lines.append("{}: {}° | عظمى {}° / صغرى {}° | مطر {}%".format(
+            item["model"], _v(item.get("temp")), _v(item.get("high")),
+            _v(item.get("low")), _v(item.get("rain"), "%", 0)
+        ))
+    if data.get("spread") is not None:
+        lines.append("مدى اختلاف الحرارة الحالية بين النماذج: {}°".format(data["spread"]))
+    else:
+        lines.append("لا تتوفر بيانات كافية لحساب اختلاف النماذج.")
+    if data.get("errors"):
+        lines.append("مصادر مقارنة غير متاحة: " + "؛ ".join(data["errors"]))
+    lines.append("بيانات النماذج عبر Open-Meteo.")
+    return "\n".join(lines)
