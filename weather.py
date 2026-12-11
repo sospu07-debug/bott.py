@@ -241,7 +241,7 @@ def get_weather(area="عمّان", force=False):
                 )
             _session.headers.update({"User-Agent": USER_AGENT})
             url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
-            payload = _get_json(url, {"lat": round(lat, 4), "lon": round(lon, 4)})
+            payload = _get_json(url, {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)})
             result = _from_metno(payload, area)
         except Exception as exc:
             errors.append("MET Norway: " + str(exc)[:180])
@@ -346,6 +346,7 @@ def format_current(data):
     if today.get("sunset"): lines.append("الغروب: " + str(today["sunset"])[11:16])
     lines += [
         "المصدر: " + data.get("source", "غير معروف"),
+        "نسبة البيانات: Open-Meteo / MET Norway — CC BY 4.0",
         "آخر جلب: " + data.get("updated", "غير معروف"),
         "الحالة: " + status,
         "تنبيه: هذه توقعات نماذج وليست قياسات محطة رصد أو تحذيراً رسمياً.",
