@@ -248,7 +248,14 @@ def get_weather(area="عمّان", force=False):
                 )
             _session.headers.update({"User-Agent": USER_AGENT})
             url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
-            payload = _get_json(\n                url,\n                {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)},\n                headers={\n                    "User-Agent": USER_AGENT,\n                    "Accept": "application/json",\n                },\n            )
+            payload = _get_json(
+                url,
+                {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)},
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                },
+            )
             result = _from_metno(payload, area)
         except Exception as exc:
             errors.append("MET Norway: " + str(exc)[:180])
