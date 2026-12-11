@@ -193,7 +193,20 @@ def _from_metno(data, area):
     instant, details, precip, summary = future[0]
     symbol = summary.get("symbol_code", "")
     rain_mm = precip.get("precipitation_amount")
-    # MET Norway does not provide the same daily extrema/sunrise fields in this product.
+    # Aggregate available forecast samples by local date.
+    grouped = {}
+    for t, d, p, s in future:
+        day = t.astimezone(TZ).date().isoformat()
+        grouped.setdefault(day, []).append(d.get("air_temperature"))
+    days = []
+    for day, values in sorted(grouped.items())[:7]:
+        values = [v for v in values if isinstance(v, (int, float))]
+        days.append({"date": day, "max": max(values) if values else None,
+                     "min": min(values) if values else None})
+    today = days[0] if days and days[0]["date"] == now.astimezone(TZ).date().isoformat() else {}
+    symbols = {"clearsky": "سماء صافية", "fair": "صحو غالباً", "partlycloudy": "غائم جزئياً", "cloudy": "غائم", "rain": "أمطار", "lightrain": "أمطار خفيفة", "heavyrain": "أمطار غزيرة", "fog": "ضباب", "snow": "ثلوج"}
+    base = symbol.split("_")[0]
+    symbol = symbols.get(base, "توقعات جوية متغيرة") + (" ليلاً" if symbol.endswith("_night") else "")
     hours = []
     for instant, d, p, s in future[:24]:
         hours.append({
@@ -209,11 +222,11 @@ def _from_metno(data, area):
         "current": {
             "temp": details.get("air_temperature"),
             "feels": None, "humidity": details.get("relative_humidity"),
-            "wind": details.get("wind_speed"),
+            "wind": details["wind_speed"] * 3.6 if details.get("wind_speed") is not None else None,
             "wind_dir": details.get("wind_from_direction"),
             "rain_mm": rain_mm, "code": None, "symbol": symbol,
         },
-        "today": {}, "days": [], "hours": hours,
+        "today": today, "days": days, "hours": hours,
         "elevation": None,
     }
 
@@ -339,7 +352,7 @@ def _direction(value):
 def format_current(data):
     c, today = data.get("current") or {}, data.get("today") or {}
     flags = []
-    if data.get("fallback"): flags.append("مصدر احتياطي")
+    if data.get("fallback"): flags.append("مصدر احتياطي؛ العظمى والصغرى من عينات التوقع المتبقية")
     if data.get("stale"): flags.append("بيانات قديمة — لم يتم تحديثها")
     if data.get("cache"): flags.append("من الذاكرة المؤقتة")
     status = " · ".join(flags) if flags else "تحديث مباشر من المصدر"
