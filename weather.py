@@ -42,6 +42,7 @@ AREAS = {
 
 AREA_LABELS = list(AREAS)
 _cache = {}
+_model_cache = {}
 _cache_lock = threading.RLock()
 _session = requests.Session()
 _session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
@@ -265,6 +266,10 @@ def get_model_comparison(area="عمّان", force=False):
     """Fetch independent ECMWF/ICON/GFS model forecasts for comparison."""
     if area not in AREAS:
         area = "عمّان"
+    with _cache_lock:
+        cached = _model_cache.get(area)
+        if cached and not force and time.time() - cached["cached_at"] < CACHE_SECONDS:
+            return dict(cached["data"])
     lat, lon, altitude = AREAS[area]
     models = [
         ("ECMWF", "ecmwf_ifs"),
@@ -290,7 +295,10 @@ def get_model_comparison(area="عمّان", force=False):
             log.warning("%s comparison unavailable: %s", label, exc)
     temps = [x["temp"] for x in results if isinstance(x.get("temp"), (int, float))]
     spread = round(max(temps) - min(temps), 1) if len(temps) >= 2 else None
-    return {"models": results, "spread": spread, "errors": errors, "updated": _stamp()}
+    result = {"models": results, "spread": spread, "errors": errors, "updated": _stamp()}
+    with _cache_lock:
+        _model_cache[area] = {"cached_at": time.time(), "data": result}
+    return result
 
 
 def _v(value, suffix="", digits=1):
