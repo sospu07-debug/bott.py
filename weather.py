@@ -21,7 +21,7 @@ TZ = ZoneInfo("Asia/Amman")
 CACHE_SECONDS = 30 * 60
 TIMEOUT = (5, 18)
 RETRIES = 2
-USER_AGENT = os.getenv(\n    "WEATHER_USER_AGENT",\n    "AmmanPersonalTelegramBot/1.0 (https://github.com/sospu07-debug/bott.py)"\n).strip()
+USER_AGENT = os.getenv(\n    "WEATHER_USER_AGENT",\n    "ACEStoreWeatherBot/1.0 (contact: sospu07@gmail.com)"\n).strip()
 
 # Approximate district centroids and terrain heights (metres ASL).
 # Coordinates/elevations are representative, not official survey points.
@@ -45,11 +45,11 @@ _session = requests.Session()
 _session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
 
 
-def _get_json(url, params=None):
+def _get_json(url, params=None, headers=None):
     last = None
     for attempt in range(RETRIES):
         try:
-            response = _session.get(url, params=params, timeout=TIMEOUT)
+            response = _session.get(url, params=params, headers=headers, timeout=TIMEOUT)
             # A 429 is a provider quota/rate-limit response: do not retry
             # immediately and worsen the limit; let the next provider run.
             if response.status_code == 429:
@@ -247,7 +247,7 @@ def get_weather(area="عمّان", force=False):
                 )
             _session.headers.update({"User-Agent": USER_AGENT})
             url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
-            payload = _get_json(url, {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)})
+            payload = _get_json(\n                url,\n                {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)},\n                headers={\n                    "User-Agent": USER_AGENT,\n                    "Accept": "application/json",\n                },\n            )
             result = _from_metno(payload, area)
         except Exception as exc:
             errors.append("MET Norway: " + str(exc)[:180])
