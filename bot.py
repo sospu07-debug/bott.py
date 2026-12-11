@@ -1,6 +1,7 @@
 
 import os
 import sys
+import asyncio
 import threading
 import traceback
 import calendar
@@ -17,6 +18,14 @@ except Exception:
 #
 import requests as http_requests
 from binance_wallet import open_menu as binance_open_menu, callback as binance_callback, post_init as binance_post_init
+from weather import (
+    AREAS as WEATHER_AREAS, get_weather, get_model_comparison,
+    format_current as format_weather_current,
+    format_today_tomorrow as format_weather_today_tomorrow,
+    format_hours as format_weather_hours,
+    format_week as format_weather_week,
+    format_comparison as format_weather_comparison,
+)
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
@@ -1833,6 +1842,7 @@ def main_keyboard():
         [InlineKeyboardButton("الالتزام", callback_data="menu_commitment")],
         [InlineKeyboardButton("تمرين", callback_data="menu_exercises")],
         [InlineKeyboardButton("الوزن والطول", callback_data="menu_body")],
+        [InlineKeyboardButton("🌤️ طقس عمّان", callback_data="weather_open")],
     ])
 
 
@@ -1843,6 +1853,39 @@ async def exercises_menu(query, user_id):
         buttons.append([InlineKeyboardButton(str(name)[:50], callback_data="exercise_view_" + str(exercise_id))])
     buttons.append([InlineKeyboardButton("رجوع للقائمة الرئيسية", callback_data="back_main")])
     await query.edit_message_text("قسم التمارين — اختر تمريناً أو أضف تمريناً جديداً:", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def _weather_area(context):
+    area = context.user_data.get("weather_area", "عمّان")
+    return area if area in WEATHER_AREAS else "عمّان"
+
+
+def _weather_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 تحديث الطقس", callback_data="weather_refresh"),
+         InlineKeyboardButton("📅 توقعات الأسبوع", callback_data="weather_week")],
+        [InlineKeyboardButton("🕒 الساعات القادمة", callback_data="weather_hours"),
+         InlineKeyboardButton("🧭 مقارنة النماذج", callback_data="weather_compare")],
+        [InlineKeyboardButton("📍 تغيير المنطقة", callback_data="weather_area"),
+         InlineKeyboardButton("↩️ رجوع", callback_data="back_main")],
+    ])
+
+
+async def _show_weather(query, context, force=False):
+    area = _weather_area(context)
+    data = await asyncio.to_thread(get_weather, area, force)
+    text = format_weather_current(data) + "\\n\\n" + format_weather_today_tomorrow(data)
+    await query.edit_message_text(text, reply_markup=_weather_keyboard())
+
+
+async def _weather_area_picker(query):
+    buttons = []
+    names = list(WEATHER_AREAS)
+    for i in range(0, len(names), 2):
+        row = [InlineKeyboardButton(name, callback_data="weather_set_{}".format(names.index(name))) for name in names[i:i+2]]
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton("رجوع للطقس", callback_data="weather_open")])
+    await query.edit_message_text("📍 اختر منطقتك في عمّان:", reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def start(update, context):
@@ -2448,6 +2491,88 @@ async def category_selected(update, context):
     await query.answer()
 
     data = query.data
+
+    # طقس عمّان متعدد المصادر
+
+    if data in ("weather_open", "weather_refresh"):
+        try:
+            await _show_weather(query, context, force=(data == "weather_refresh"))
+        except Exception as exc:
+            await query.edit_message_text(
+                "تعذّر جلب الطقس حالياً من المصادر المتاحة.\n"
+                "لم أعرض بيانات قديمة على أنها طقس حالي.\n"
+                "التفاصيل: {}".format(str(exc)[:500]),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 إعادة المحاولة", callback_data="weather_refresh")],
+                    [InlineKeyboardButton("↩️ رجوع", callback_data="back_main")]
+                ])
+            )
+        return ConversationHandler.END
+
+    if data == "weather_area":
+        await _weather_area_picker(query)
+        return ConversationHandler.END
+
+    if data.startswith("weather_set_"):
+        try:
+            index = int(data.rsplit("_", 1)[1])
+            area = list(WEATHER_AREAS)[index]
+            context.user_data["weather_area"] = area
+            await _show_weather(query, context, force=True)
+        except Exception as exc:
+            await query.edit_message_text(
+                "تعذّر جلب طقس المنطقة: {}".format(str(exc)[:300]),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("اختيار منطقة أخرى", callback_data="weather_area")],
+                    [InlineKeyboardButton("رجوع", callback_data="weather_open")]
+                ])
+            )
+        return ConversationHandler.END
+
+    if data == "weather_week":
+        try:
+            result = await asyncio.to_thread(get_weather, _weather_area(context), False)
+            await query.edit_message_text(
+                format_weather_week(result),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("رجوع للطقس", callback_data="weather_open")],
+                    [InlineKeyboardButton("تحديث الطقس", callback_data="weather_refresh")]
+                ])
+            )
+        except Exception as exc:
+            await query.edit_message_text(
+                "توقعات الأسبوع غير متاحة حالياً: {}".format(str(exc)[:300]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="weather_open")]])
+            )
+        return ConversationHandler.END
+
+    if data == "weather_hours":
+        try:
+            result = await asyncio.to_thread(get_weather, _weather_area(context), False)
+            await query.edit_message_text(
+                format_weather_hours(result),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع للطقس", callback_data="weather_open")]])
+            )
+        except Exception as exc:
+            await query.edit_message_text(
+                "توقعات الساعات غير متاحة حالياً: {}".format(str(exc)[:300]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="weather_open")]])
+            )
+        return ConversationHandler.END
+
+    if data == "weather_compare":
+        try:
+            result = await asyncio.to_thread(get_model_comparison, _weather_area(context), False)
+            await query.edit_message_text(
+                format_weather_comparison(result),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع للطقس", callback_data="weather_open")]])
+            )
+        except Exception as exc:
+            await query.edit_message_text(
+                "مقارنة النماذج غير متاحة حالياً: {}".format(str(exc)[:300]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="weather_open")]])
+            )
+        return ConversationHandler.END
 
     # القوائم الرئيسية
 
