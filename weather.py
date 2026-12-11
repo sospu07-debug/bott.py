@@ -21,7 +21,10 @@ TZ = ZoneInfo("Asia/Amman")
 CACHE_SECONDS = 30 * 60
 TIMEOUT = (5, 18)
 RETRIES = 2
-USER_AGENT = os.getenv(\n    "WEATHER_USER_AGENT",\n    "ACEStoreWeatherBot/1.0 (contact: sospu07@gmail.com)"\n).strip()
+USER_AGENT = os.getenv(
+    "WEATHER_USER_AGENT",
+    "ACEStoreWeatherBot/1.0 (contact: sospu07@gmail.com)"
+).strip()
 
 # Approximate district centroids and terrain heights (metres ASL).
 # Coordinates/elevations are representative, not official survey points.
