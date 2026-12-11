@@ -21,10 +21,7 @@ TZ = ZoneInfo("Asia/Amman")
 CACHE_SECONDS = 30 * 60
 TIMEOUT = (5, 18)
 RETRIES = 2
-USER_AGENT = os.getenv(
-    "WEATHER_USER_AGENT",
-    "AmmanPersonalTelegramBot/1.0 (weather forecast; contact: configure WEATHER_USER_AGENT)"
-)
+USER_AGENT = os.getenv("WEATHER_USER_AGENT", "").strip()
 
 # Approximate district centroids and terrain heights (metres ASL).
 # Coordinates/elevations are representative, not official survey points.
@@ -238,6 +235,11 @@ def get_weather(area="عمّان", force=False):
 
     if result is None:
         try:
+            if not USER_AGENT or "@" not in USER_AGENT:
+                raise RuntimeError(
+                    "اضبط WEATHER_USER_AGENT في Render مع اسم التطبيق وبريد تواصل صالح لاستخدام MET Norway"
+                )
+            _session.headers.update({"User-Agent": USER_AGENT})
             url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
             payload = _get_json(url, {"lat": round(lat, 4), "lon": round(lon, 4)})
             result = _from_metno(payload, area)
