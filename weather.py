@@ -7,6 +7,7 @@ MET Norway as its forecast providers; this module uses those public APIs
 rather than scraping Amman Weather pages or private endpoints.
 """
 import json
+import math
 import logging
 import os
 import threading
@@ -190,28 +191,46 @@ def _from_metno(data, area):
         raise ValueError("MET Norway returned no forecast points")
     now = datetime.now(timezone.utc)
     future = []
+    samples = []
     for item in series:
         instant = datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
-        if instant >= now:
+        if True:
             details = item.get("data", {}).get("instant", {}).get("details", {})
             next_data = item.get("data", {}).get("next_1_hours", {}).get("details", {})
             summary = item.get("data", {}).get("next_1_hours", {}).get("summary", {})
-            future.append((instant, details, next_data, summary))
+            samples.append((instant, details, next_data, summary))
+            if instant >= now:
+                future.append((instant, details, next_data, summary))
     if not future:
         raise ValueError("MET Norway returned no future forecast points")
-    instant, details, precip, summary = future[0]
+    instant, details, precip, summary = min(samples, key=lambda x: abs((x[0]-now).total_seconds()))
     symbol = summary.get("symbol_code", "")
     rain_mm = precip.get("precipitation_amount")
-    # Aggregate available forecast samples by local date.
+    # Only report full-day extrema when the available samples cover the day.
     grouped = {}
-    for t, d, p, s in future:
+    for t, d, p, s in samples:
         day = t.astimezone(TZ).date().isoformat()
-        grouped.setdefault(day, []).append(d.get("air_temperature"))
+        if day >= now.astimezone(TZ).date().isoformat():
+            grouped.setdefault(day, []).append((t, d, p, s))
     days = []
-    for day, values in sorted(grouped.items())[:7]:
-        values = [v for v in values if isinstance(v, (int, float))]
-        days.append({"date": day, "max": max(values) if values else None,
-                     "min": min(values) if values else None})
+    for day, rows in sorted(grouped.items())[:7]:
+        values = [d.get("air_temperature") for t,d,p,s in rows if isinstance(d.get("air_temperature"), (int,float))]
+        complete = rows[0][0].astimezone(TZ).hour == 0 and rows[-1][0].astimezone(TZ).hour >= 21
+        probs = [p.get("probability_of_precipitation") for t,d,p,s in rows]
+        amounts = [p.get("precipitation_amount") for t,d,p,s in rows]
+        hourly_complete = complete and len(rows) == 24
+        codes = {"clearsky":0,"fair":1,"partlycloudy":2,"cloudy":3,"fog":45,"rain":61,"lightrain":61,"heavyrain":65,"snow":71}
+        midday = min(rows, key=lambda row: abs(row[0].astimezone(TZ).hour-12))
+        days.append({"date":day,"max":max(values) if values and complete else None,
+                     "min":min(values) if values and complete else None,
+                     "code":codes.get(midday[3].get("symbol_code","").split("_")[0]),
+                     "rain_prob":max(probs) if hourly_complete and all(isinstance(v,(int,float)) for v in probs) else None,
+                     "rain_mm":sum(amounts) if hourly_complete and all(isinstance(v,(int,float)) for v in amounts) else None})
+    temp, humidity, wind = (details.get(k) for k in ("air_temperature","relative_humidity","wind_speed"))
+    feels = None
+    if all(isinstance(v,(int,float)) for v in (temp,humidity,wind)):
+        vapor = humidity / 100 * 6.105 * math.exp(17.27 * temp / (237.7 + temp))
+        feels = round(temp + 0.33 * vapor - 0.70 * wind - 4, 1)
     today = days[0] if days and days[0]["date"] == now.astimezone(TZ).date().isoformat() else {}
     symbols = {"clearsky": "سماء صافية", "fair": "صحو غالباً", "partlycloudy": "غائم جزئياً", "cloudy": "غائم", "rain": "أمطار", "lightrain": "أمطار خفيفة", "heavyrain": "أمطار غزيرة", "fog": "ضباب", "snow": "ثلوج"}
     base = symbol.split("_")[0]
@@ -230,7 +249,7 @@ def _from_metno(data, area):
         "fallback": True, "updated": _stamp(),
         "current": {
             "temp": details.get("air_temperature"),
-            "feels": None, "humidity": details.get("relative_humidity"),
+            "feels": feels, "humidity": details.get("relative_humidity"),
             "wind": details["wind_speed"] * 3.6 if details.get("wind_speed") is not None else None,
             "wind_dir": details.get("wind_from_direction"),
             "rain_mm": rain_mm, "code": None, "symbol": symbol,
@@ -274,7 +293,7 @@ def _get_weather_locked(area="عمّان", force=False):
                     "يجب أن يحتوي WEATHER_USER_AGENT على بريد تواصل أو رابط تعريفي صالح"
                 )
             _session.headers.update({"User-Agent": USER_AGENT})
-            url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+            url = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
             payload = _get_json(
                 url,
                 {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)},
@@ -371,7 +390,7 @@ def _direction(value):
 def format_current(data):
     c, today = data.get("current") or {}, data.get("today") or {}
     flags = []
-    if data.get("fallback"): flags.append("مصدر احتياطي؛ العظمى والصغرى من عينات التوقع المتبقية")
+    if data.get("fallback"): flags.append("مصدر احتياطي؛ المحسوسة تقديرية، والبيانات اليومية الناقصة لا تُخمّن")
     if data.get("stale"): flags.append("بيانات قديمة — لم يتم تحديثها")
     if data.get("cache"): flags.append("من الذاكرة المؤقتة")
     status = " · ".join(flags) if flags else "تحديث مباشر من المصدر"
