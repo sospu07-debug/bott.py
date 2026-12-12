@@ -41,12 +41,17 @@ AREAS = {
 AREA_LABELS = list(AREAS)
 _cache = {}
 _model_cache = {}
+_provider_cooldown = {}
+_request_lock = threading.RLock()
 _cache_lock = threading.RLock()
 _session = requests.Session()
 _session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
 
 
 def _get_json(url, params=None, headers=None):
+    provider = url.split("/")[2]
+    if time.time() < _provider_cooldown.get(provider, 0):
+        raise RuntimeError("Provider cooldown after HTTP 429")
     last = None
     for attempt in range(RETRIES):
         try:
@@ -54,6 +59,9 @@ def _get_json(url, params=None, headers=None):
             # A 429 is a provider quota/rate-limit response: do not retry
             # immediately and worsen the limit; let the next provider run.
             if response.status_code == 429:
+                retry = response.headers.get("Retry-After", "")
+                delay = max(900, int(retry)) if retry.isdigit() else 1800
+                _provider_cooldown[provider] = time.time() + delay
                 raise RuntimeError("HTTP 429: provider rate limit; switching to fallback")
             if response.status_code in (500, 502, 503, 504):
                 response.raise_for_status()
@@ -97,6 +105,7 @@ def _open_meteo(lat, lon, altitude, model="best_match"):
     params = {
         "latitude": lat, "longitude": lon, "elevation": altitude,
         "timezone": "Asia/Amman", "forecast_days": 7,
+        "wind_speed_unit": "kmh",
         "current": ",".join([
             "temperature_2m", "relative_humidity_2m", "apparent_temperature",
             "is_day", "precipitation", "rain", "showers", "weather_code",
@@ -232,11 +241,16 @@ def _from_metno(data, area):
 
 
 def get_weather(area="عمّان", force=False):
+    with _request_lock:
+        return _get_weather_locked(area, force)
+
+
+def _get_weather_locked(area="عمّان", force=False):
     if area not in AREAS:
         area = "عمّان"
     with _cache_lock:
         cached = _cache.get(area)
-        if cached and not force and time.time() - cached["cached_at"] < CACHE_SECONDS:
+        if cached and time.time() - cached["cached_at"] < (300 if force else CACHE_SECONDS):
             result = dict(cached["data"])
             result["cache"] = True
             return result
@@ -292,6 +306,11 @@ def get_weather(area="عمّان", force=False):
 
 
 def get_model_comparison(area="عمّان", force=False):
+    with _request_lock:
+        return _get_model_comparison_locked(area, force)
+
+
+def _get_model_comparison_locked(area="عمّان", force=False):
     """Fetch independent ECMWF/ICON/GFS model forecasts for comparison."""
     if area not in AREAS:
         area = "عمّان"
