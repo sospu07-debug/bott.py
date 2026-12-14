@@ -1932,23 +1932,7 @@ def _wallet_distribution(balances, rate):
 async def money_menu(update, context):
     query = update.callback_query
     await query.answer()
-
     user_id = update.effective_user.id
-    balances = get_all_balances(user_id)
-    rate = RATE
-    msg = format_balances(user_id)
-    output = None
-    try:
-        output, caption = _wallet_distribution(balances, rate)
-        if output is not None:
-            await query.message.reply_photo(photo=output, caption=caption)
-            msg = "فلوس — اختر القسم"
-    except Exception:
-        traceback.print_exc()
-    finally:
-        if output is not None:
-            output.close()
-
     kb = [
         [
             InlineKeyboardButton("بنك", callback_data="cat_bank"),
@@ -1960,10 +1944,23 @@ async def money_menu(update, context):
         [InlineKeyboardButton("رجوع", callback_data="back_main")],
     ]
 
-    await query.edit_message_text(
-        msg,
-        reply_markup=InlineKeyboardMarkup(kb)
-    )
+    markup = InlineKeyboardMarkup(kb)
+    output = None
+    try:
+        output, caption = _wallet_distribution(get_all_balances(user_id), RATE)
+        if output is not None:
+            await query.message.reply_photo(photo=output, caption=caption, reply_markup=markup)
+            try:
+                await query.message.delete()
+            except Exception:
+                await query.edit_message_reply_markup(reply_markup=None)
+            return
+    except Exception:
+        traceback.print_exc()
+    finally:
+        if output is not None:
+            output.close()
+    await query.edit_message_text(format_balances(user_id), reply_markup=markup)
 
 
 async def notes_menu(update, context):
@@ -2578,6 +2575,21 @@ async def category_selected(update, context):
     await _stop_habit_live(update.effective_user.id)
     query = update.callback_query
     await query.answer()
+    if query.message and query.message.photo:
+        # Replace wallet photo with a normal menu message before text-only handlers.
+        from telegram import CallbackQuery
+        old = query.message
+        new = await old.reply_text("جاري فتح القائمة...")
+        try:
+            await old.delete()
+        except Exception:
+            await old.edit_reply_markup(reply_markup=None)
+        replacement = CallbackQuery(id=query.id, from_user=query.from_user,
+                                    chat_instance=query.chat_instance, message=new,
+                                    data=query.data)
+        replacement.set_bot(context.bot)
+        update.callback_query = replacement
+        query = replacement
 
     data = query.data
 
