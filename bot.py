@@ -2576,20 +2576,28 @@ async def category_selected(update, context):
     query = update.callback_query
     await query.answer()
     if query.message and query.message.photo:
-        # Replace wallet photo with a normal menu message before text-only handlers.
         from telegram import CallbackQuery
         old = query.message
+        if query.data == "back_main":
+            await old.reply_text("القائمة الرئيسية", reply_markup=main_keyboard())
+            try:
+                await old.delete()
+            except Exception:
+                await old.edit_reply_markup(reply_markup=None)
+            return ConversationHandler.END
         new = await old.reply_text("جاري فتح القائمة...")
-        try:
-            await old.delete()
-        except Exception:
-            await old.edit_reply_markup(reply_markup=None)
         replacement = CallbackQuery(id=query.id, from_user=query.from_user,
                                     chat_instance=query.chat_instance, message=new,
                                     data=query.data)
         replacement.set_bot(context.bot)
-        update.callback_query = replacement
+        # Telegram Update objects are immutable; construct a new local update.
+        update = Update(update_id=update.update_id, callback_query=replacement)
+        update.set_bot(context.bot)
         query = replacement
+        try:
+            await old.delete()
+        except Exception:
+            await old.edit_reply_markup(reply_markup=None)
 
     data = query.data
 
