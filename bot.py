@@ -1834,7 +1834,7 @@ async def send_csv(update, context, date_filter, filename):
 # ============================================================
 
 def main_keyboard():
-    return InlineKeyboardMarkup([
+    buttons = [
         [InlineKeyboardButton("فلوس", callback_data="menu_money")],
         [InlineKeyboardButton("Binance", callback_data="binance_menu")],
         [InlineKeyboardButton("ملاحظات", callback_data="menu_notes")],
@@ -1843,7 +1843,9 @@ def main_keyboard():
         [InlineKeyboardButton("تمرين", callback_data="menu_exercises")],
         [InlineKeyboardButton("الوزن والطول", callback_data="menu_body")],
         [InlineKeyboardButton("🌤️ طقس عمّان", callback_data="weather_open")],
-    ])
+    ]
+    flat = [button for row in buttons for button in row]
+    return InlineKeyboardMarkup([flat[i:i+3] for i in range(0, len(flat), 3)])
 
 
 async def exercises_menu(query, user_id):
@@ -2002,7 +2004,7 @@ async def commitment_menu(update, context, kind):
         [InlineKeyboardButton(add_label, callback_data="habit_add_" + kind)],
         [InlineKeyboardButton("رجوع", callback_data="back_main")],
     ]
-    await query.edit_message_text(title + ":", reply_markup=InlineKeyboardMarkup(kb))
+    await query.edit_message_text(title + ":", reply_markup=InlineKeyboardMarkup([[button for row in kb for button in row]]))
 
 
 async def show_habits_list(query, user_id, kind=None):
@@ -2021,6 +2023,8 @@ async def show_habits_list(query, user_id, kind=None):
         label = str(name)[:35]
         buttons.append([InlineKeyboardButton(label, callback_data="habit_v_" + str(h_id))])
     back = "menu_commitment" if kind == "commit" else ("menu_quit" if kind == "quit" else "back_main")
+    flat = [button for row in buttons for button in row]
+    buttons = [flat[i:i+3] for i in range(0, len(flat), 3)]
     buttons.append([InlineKeyboardButton("رجوع", callback_data=back)])
     await query.edit_message_text("اختر من القائمة:", reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -2181,8 +2185,7 @@ def _habit_live_text(name, start_ts):
 async def _habit_live_loop(query, name, start_ts, markup, initial):
     from telegram.error import RetryAfter, BadRequest, TelegramError
     last = initial
-    deadline = asyncio.get_running_loop().time() + 300
-    while asyncio.get_running_loop().time() < deadline:
+    while True:
         await asyncio.sleep(1)
         msg = _habit_live_text(name, start_ts)
         if msg == last:
@@ -2212,7 +2215,7 @@ async def show_habit_detail(query, user_id, habit_id):
         [InlineKeyboardButton("حذف", callback_data="habit_d_" + str(h_id))],
         [InlineKeyboardButton("رجوع للقائمة", callback_data="habit_list_" + kind)]
     ]
-    kb.insert(0, [InlineKeyboardButton("تحديث العداد", callback_data="habit_v_" + str(h_id))])
+    kb = [[button for row in kb[:3] for button in row], kb[3]]
     markup = InlineKeyboardMarkup(kb)
     msg = _habit_live_text(name, start_ts)
     await query.edit_message_text(msg, reply_markup=markup)
