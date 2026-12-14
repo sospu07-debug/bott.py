@@ -1898,12 +1898,56 @@ async def start(update, context):
     )
 
 
+def _wallet_distribution(balances, rate):
+    cash, bank, usd = (float(balances[k]) for k in ("cash", "bank", "dollar"))
+    values = [cash, bank, usd * rate]
+    total = sum(values)
+    if plt is None or any(v < 0 for v in values) or total <= 0 or rate <= 0:
+        return None, ""
+    colors = ["#16a34a", "#3b82f6", "#eab308"]
+    fig, ax = plt.subplots(figsize=(6, 6), facecolor="#101827")
+    try:
+        ax.pie(values, colors=colors, startangle=90, counterclock=False,
+               wedgeprops={"width":0.28, "edgecolor":"#101827", "linewidth":2},
+               autopct=lambda p: "{:.1f}%".format(p) if p >= 3 else "",
+               pctdistance=0.86, textprops={"color":"white","fontsize":11,"weight":"bold"})
+        ax.text(0,0.15,"TOTAL",ha="center",color="#aab5c5",fontsize=12)
+        ax.text(0,-0.02,"{:,.2f} JOD".format(total),ha="center",color="white",fontsize=20,weight="bold")
+        ax.text(0,-0.19,"{:,.2f} USD".format(total/rate),ha="center",color="#aab5c5",fontsize=12)
+        ax.legend(["Cash","Bank","USD"],loc="lower center",bbox_to_anchor=(0.5,-0.06),ncol=3,frameon=False,labelcolor="white")
+        ax.set_aspect("equal")
+        output = BytesIO()
+        fig.savefig(output,format="png",dpi=150,bbox_inches="tight",facecolor=fig.get_facecolor())
+        output.seek(0)
+    finally:
+        plt.close(fig)
+    caption = ("كاش: {:.2f} JOD — {:.1f}%\n"
+               "بنك: {:.2f} JOD — {:.1f}%\n"
+               "دولار: {:.2f} USD ({:.2f} JOD) — {:.1f}%\n"
+               "الإجمالي: {:.2f} JOD\n"
+               "1 USD = {:.4f} JOD").format(cash,cash/total*100,bank,bank/total*100,usd,values[2],values[2]/total*100,total,rate)
+    return output, caption
+
+
 async def money_menu(update, context):
     query = update.callback_query
     await query.answer()
 
     user_id = update.effective_user.id
+    balances = get_all_balances(user_id)
+    rate = RATE
     msg = format_balances(user_id)
+    output = None
+    try:
+        output, caption = _wallet_distribution(balances, rate)
+        if output is not None:
+            await query.message.reply_photo(photo=output, caption=caption)
+            msg = "فلوس — اختر القسم"
+    except Exception:
+        traceback.print_exc()
+    finally:
+        if output is not None:
+            output.close()
 
     kb = [
         [
