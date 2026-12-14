@@ -1921,11 +1921,10 @@ def _wallet_distribution(balances, rate):
         output.seek(0)
     finally:
         plt.close(fig)
-    caption = ("كاش: {:.2f} JOD — {:.1f}%\n"
-               "بنك: {:.2f} JOD — {:.1f}%\n"
-               "دولار: {:.2f} USD ({:.2f} JOD) — {:.1f}%\n"
-               "الإجمالي: {:.2f} JOD\n"
-               "1 USD = {:.4f} JOD").format(cash,cash/total*100,bank,bank/total*100,usd,values[2],values[2]/total*100,total,rate)
+    caption = ("Cash: {:.2f} JOD\n"
+               "Bank: {:.2f} JOD\n"
+               "USD: {:.2f} USD\n"
+               "Total: {:.2f} JOD").format(cash, bank, usd, total)
     return output, caption
 
 
