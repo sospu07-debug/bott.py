@@ -1889,6 +1889,7 @@ async def _weather_area_picker(query):
 
 
 async def start(update, context):
+    await _stop_habit_live(update.effective_user.id)
     await update.message.reply_text(
         "القائمة الرئيسية",
         reply_markup=main_keyboard()
@@ -2148,39 +2149,79 @@ async def habits_choose_time(update, context, kind):
     )
 
 
+_habit_live_tasks = {}
+
+async def _stop_habit_live(user_id):
+    task = _habit_live_tasks.pop(user_id, None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+def _habit_live_text(name, start_ts):
+    try:
+        start = datetime.fromisoformat(str(start_ts))
+        start = start.replace(tzinfo=AMMAN_TZ) if start.tzinfo is None else start.astimezone(AMMAN_TZ)
+    except (ValueError, TypeError):
+        return name + "\nتاريخ البداية غير معروف"
+    now = max(start, now_amman())
+    months = (now.year-start.year)*12 + now.month-start.month
+    def anchor(n):
+        y, m = divmod(start.year*12+start.month-1+n, 12)
+        return start.replace(year=y, month=m+1, day=min(start.day, calendar.monthrange(y,m+1)[1]))
+    if anchor(months) > now:
+        months -= 1
+    years, months_left = divmod(months,12)
+    days, seconds = divmod(int((now-anchor(months)).total_seconds()),86400)
+    hours, seconds = divmod(seconds,3600)
+    minutes, seconds = divmod(seconds,60)
+    return ("{}\nتاريخ البداية: {}\nوقت البداية: {}\n\n"
+            "سنوات: {}\nأشهر: {}\nأيام: {}\nساعات: {}\nدقائق: {}\nثواني: {}").format(
+        name,start.strftime("%Y/%m/%d"),start.strftime("%H:%M:%S"),years,months_left,days,hours,minutes,seconds)
+
+async def _habit_live_loop(query, name, start_ts, markup, initial):
+    from telegram.error import RetryAfter, BadRequest, TelegramError
+    last = initial
+    deadline = asyncio.get_running_loop().time() + 300
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(1)
+        msg = _habit_live_text(name, start_ts)
+        if msg == last:
+            continue
+        try:
+            await query.edit_message_text(msg, reply_markup=markup)
+            last = msg
+        except RetryAfter as exc:
+            delay = exc.retry_after
+            await asyncio.sleep(delay.total_seconds() if hasattr(delay,"total_seconds") else float(delay))
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                return
+        except TelegramError:
+            return
+
 async def show_habit_detail(query, user_id, habit_id):
+    await _stop_habit_live(user_id)
     h = get_habit_by_id(habit_id, user_id)
     if not h:
         await query.edit_message_text("العنصر غير موجود.")
         return
     h_id, kind, name, start_ts = h
-    title = KIND_AR.get(kind, kind)
-    try:
-        start_dt = datetime.fromisoformat(str(start_ts))
-        if start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=AMMAN_TZ)
-        else:
-            start_dt = start_dt.astimezone(AMMAN_TZ)
-        start_display = start_dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        start_display = str(start_ts)[:16].replace("T", " ")
-    duration = format_duration(str(start_ts))
-    history = get_habit_streak_history(user_id, h_id)
-    msg = (
-        "{}: {}\n"
-        "بداية العداد الحالي: {}\n"
-        "المدة الحالية: {}\n"
-        "عدد مرات الخسارة: {}\n"
-        "اختر الشهر وسجل أيامك بعلامة صح أو اكس."
-    ).format(title, name, start_display, duration, len(history))
-    back = "menu_commitment" if kind == "commit" else "menu_quit"
     kb = [
         [InlineKeyboardButton("متابعة الأيام", callback_data="hcal_{}_{}".format(h_id, str(start_ts)[:7] if len(str(start_ts)) >= 7 else now_amman().strftime("%Y-%m")))],
         [InlineKeyboardButton("السجل", callback_data="hlog_" + str(h_id))],
         [InlineKeyboardButton("حذف", callback_data="habit_d_" + str(h_id))],
         [InlineKeyboardButton("رجوع للقائمة", callback_data="habit_list_" + kind)]
     ]
-    await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(kb))
+    kb.insert(0, [InlineKeyboardButton("تحديث العداد", callback_data="habit_v_" + str(h_id))])
+    markup = InlineKeyboardMarkup(kb)
+    msg = _habit_live_text(name, start_ts)
+    await query.edit_message_text(msg, reply_markup=markup)
+    task = asyncio.create_task(_habit_live_loop(query, name, start_ts, markup, msg))
+    _habit_live_tasks[user_id] = task
+    def cleanup(done):
+        if _habit_live_tasks.get(user_id) is done:
+            _habit_live_tasks.pop(user_id, None)
+    task.add_done_callback(cleanup)
 
 
 async def body_menu(update, context):
@@ -2487,6 +2528,7 @@ def _numeric_state(target):
 
 
 async def category_selected(update, context):
+    await _stop_habit_live(update.effective_user.id)
     query = update.callback_query
     await query.answer()
 
