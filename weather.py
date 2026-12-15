@@ -334,6 +334,21 @@ def _get_weather_locked(area="عمّان", force=False):
             return result
         raise RuntimeError("تعذّر جلب الطقس من جميع المصادر: " + " | ".join(errors))
 
+    if result.get("source") == "Open-Meteo ECMWF":
+        try:
+            icon = _from_open_meteo(_open_meteo(lat, lon, altitude, "icon_global"), area, "Open-Meteo ICON")
+            humidity = icon["current"].get("humidity")
+            if humidity is not None:
+                result["current"]["humidity"] = humidity
+                result["humidity_source"] = "ICON"
+            icon_days = {d["date"]: d for d in icon["days"]}
+            for day in result["days"]:
+                other = icon_days.get(day["date"], {})
+                if other.get("rain_prob") is not None:
+                    day["rain_prob"] = other["rain_prob"]
+                    day["rain_source"] = "ICON"
+        except Exception as exc:
+            errors.append("ICON: " + str(exc)[:180])
     result["errors"] = errors
     result["cache"] = False
     with _cache_lock:
@@ -419,6 +434,11 @@ def format_current(data):
     if data.get("stale"):
         lines.append("بيانات قديمة: " + data.get("updated", ""))
     lines.append("المصدر: " + data.get("source", "غير معروف"))
+    if data.get("humidity_source") or today.get("rain_source"):
+        fields = []
+        if today.get("rain_source"): fields.append("المطر")
+        if data.get("humidity_source"): fields.append("الرطوبة")
+        lines.append("ICON: " + " / ".join(fields))
     return "\n".join(lines)
 
 
