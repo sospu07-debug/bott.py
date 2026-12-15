@@ -145,7 +145,15 @@ def init_db():
   with _local_conn() as c:c.executescript(schema)
   log.warning("Binance is using temporary local database: %s",LOCAL_DB_PATH)
 
+_ban_until = 1797347151.417 + 5
+
+class BinanceCooldown(RuntimeError):
+ pass
+
 def api(method,path,params=None,base=None,signed=True):
+ global _ban_until
+ if time.time() < _ban_until:
+  raise BinanceCooldown("Binance محظور مؤقتاً حتى " + datetime.fromtimestamp(_ban_until,timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S"))
  if signed and (not KEY or not SECRET): raise RuntimeError("أضف BINANCE_API_KEY وBINANCE_API_SECRET")
  p=dict(params or {})
  if signed:
@@ -165,8 +173,12 @@ def api(method,path,params=None,base=None,signed=True):
    try:
     r=S.request(method,host+path,params=p if method=="GET" else None,data=p if method!="GET" else None,timeout=12)
     if r.status_code in (418,429):
-     last=requests.HTTPError(f"Binance rate limit {r.status_code}: {r.text[:200]}",response=r)
-     time.sleep(min(10,2**(attempt+1)));continue
+     import re
+     match=re.search(r"banned until (\d+)",r.text)
+     retry=r.headers.get("Retry-After","")
+     delay=int(retry) if retry.isdigit() else (1800 if r.status_code==418 else 300)
+     _ban_until=max(time.time()+delay, int(match.group(1))/1000+5 if match else 0)
+     raise BinanceCooldown("Binance محظور مؤقتاً حتى " + datetime.fromtimestamp(_ban_until,timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S"))
     if r.status_code in (403,451):
      last=requests.HTTPError(f"Binance HTTP {r.status_code} at {host}: {r.text[:200]}",response=r)
      break
@@ -388,7 +400,7 @@ async def background(app):
     await asyncio.to_thread(sync_flows)
     await asyncio.to_thread(sync_income)
   except Exception:log.exception("background Binance sync")
-  await asyncio.sleep(INTERVAL)
+  await asyncio.sleep(max(INTERVAL, _ban_until-time.time()))
 
 async def post_init(app):
  init_db()
