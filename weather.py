@@ -104,7 +104,7 @@ def _weather_ar(code):
 
 def _open_meteo(lat, lon, altitude, model="best_match"):
     params = {
-        "latitude": lat, "longitude": lon, "elevation": altitude,
+        "latitude": lat, "longitude": lon,
         "timezone": "Asia/Amman", "forecast_days": 7,
         "wind_speed_unit": "kmh",
         "current": ",".join([
@@ -389,33 +389,17 @@ def _direction(value):
 
 def format_current(data):
     c, today = data.get("current") or {}, data.get("today") or {}
-    flags = []
-    if data.get("fallback"): flags.append("مصدر احتياطي؛ المحسوسة تقديرية، والبيانات اليومية الناقصة لا تُخمّن")
-    if data.get("stale"): flags.append("بيانات قديمة — لم يتم تحديثها")
-    if data.get("cache"): flags.append("من الذاكرة المؤقتة")
-    status = " · ".join(flags) if flags else "تحديث مباشر من المصدر"
-    condition = _weather_ar(c.get("code")) if c.get("code") is not None else (c.get("symbol") or "توقعات جوية")
     lines = [
-        "🌤️ طقس " + data.get("area", "عمّان"),
-        "الحالة: " + condition,
-        "الحرارة: " + _v(c.get("temp"), "°"),
-        "المحسوسة: " + _v(c.get("feels"), "°"),
-        "العظمى / الصغرى: {} / {}".format(_v(today.get("max"), "°"), _v(today.get("min"), "°")),
+        "طقس " + data.get("area", "عمّان"),
+        "الحرارة حالياً: " + _v(c.get("temp"), "°", 0),
+        "أعلى حرارة: " + _v(today.get("max"), "°", 0),
+        "أقل حرارة: " + _v(today.get("min"), "°", 0),
+        "نسبة المطر: " + _v(today.get("rain_prob"), "%", 0),
         "الرطوبة: " + _v(c.get("humidity"), "%", 0),
-        "الرياح: {} كم/س — {}".format(_v(c.get("wind"), "", 1), _direction(c.get("wind_dir"))),
-        "المطر الآن: " + _v(c.get("rain_mm"), " ملم"),
-        "احتمال المطر اليوم: " + _v(today.get("rain_prob"), "%", 0),
-        "كمية المطر المتوقعة اليوم: " + _v(today.get("rain_mm"), " ملم"),
     ]
-    if today.get("sunrise"): lines.append("الشروق: " + str(today["sunrise"])[11:16])
-    if today.get("sunset"): lines.append("الغروب: " + str(today["sunset"])[11:16])
-    lines += [
-        "المصدر: " + data.get("source", "غير معروف"),
-        "نسبة البيانات: Open-Meteo / MET Norway — CC BY 4.0",
-        "آخر جلب: " + data.get("updated", "غير معروف"),
-        "الحالة: " + status,
-        "تنبيه: هذه توقعات نماذج وليست قياسات محطة رصد أو تحذيراً رسمياً.",
-    ]
+    if data.get("stale"):
+        lines.append("بيانات قديمة: " + data.get("updated", ""))
+    lines.append("المصدر: " + data.get("source", "غير معروف"))
     return "\n".join(lines)
 
 
@@ -424,7 +408,7 @@ def format_today_tomorrow(data):
     lines = ["📅 توقعات اليوم والغد — " + data.get("area", "عمّان")]
     for label, item in zip(("اليوم", "الغد"), days[:2]):
         lines.append(
-            "{}: {} | العظمى {}° / الصغرى {}° | المطر {}%، الكمية {} ملم".format(
+            "{}: {} | العظمى {}° / الصغرى {}° | المطر {}، الكمية {}".format(
                 label, _weather_ar(item.get("code")), _v(item.get("max")),
                 _v(item.get("min")), _v(item.get("rain_prob"), "%", 0),
                 _v(item.get("rain_mm"), " ملم")
@@ -439,7 +423,7 @@ def format_hours(data):
     lines = ["🕒 الساعات الـ24 القادمة — " + data.get("area", "عمّان")]
     for item in (data.get("hours") or [])[:24]:
         lines.append(
-            "{} | {}° | مطر {}% · {} ملم".format(
+            "{} | {}° | مطر {} · {}".format(
                 item.get("time", "--:--"), _v(item.get("temp")),
                 _v(item.get("rain_prob"), "%", 0), _v(item.get("rain_mm"), " ملم")
             )
@@ -451,7 +435,7 @@ def format_week(data):
     lines = ["📅 توقعات 7 أيام — " + data.get("area", "عمّان")]
     for item in (data.get("days") or [])[:7]:
         lines.append(
-            "{} | {} | {}° / {}° | مطر {}% · {} ملم".format(
+            "{} | {} | {}° / {}° | مطر {} · {}".format(
                 item.get("date", ""), _weather_ar(item.get("code")),
                 _v(item.get("max")), _v(item.get("min")),
                 _v(item.get("rain_prob"), "%", 0), _v(item.get("rain_mm"), " ملم")
@@ -465,7 +449,7 @@ def format_week(data):
 def format_comparison(data):
     lines = ["🧭 مقارنة النماذج (ليست متوسطاً مدمجاً)"]
     for item in data.get("models", []):
-        lines.append("{}: {}° | عظمى {}° / صغرى {}° | مطر {}%".format(
+        lines.append("{}: {}° | عظمى {}° / صغرى {}° | مطر {}".format(
             item["model"], _v(item.get("temp")), _v(item.get("high")),
             _v(item.get("low")), _v(item.get("rain"), "%", 0)
         ))
