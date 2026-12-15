@@ -325,6 +325,15 @@ def menu():
  [InlineKeyboardButton("الأرباح والخسائر",callback_data="bn_pnl")],
  [InlineKeyboardButton("رجوع",callback_data="back_money")]])
 
+def get_preference(uid, name, default):
+ with conn() as db:
+  row=db.execute("SELECT value FROM bw_state WHERE name=?",(f"pref:{uid}:{name}",)).fetchone()
+ return row["value"] if row else default
+
+def set_preference(uid, name, value):
+ with conn() as db:
+  db.execute("INSERT OR REPLACE INTO bw_state VALUES(?,?)",(f"pref:{uid}:{name}",str(value)))
+
 def authorized(update):
  return bool(update.effective_user and ALLOWED and update.effective_user.id in ALLOWED)
 
@@ -388,7 +397,9 @@ async def refresh_total(app):
    delta=round(total-previous,2)
    if delta:
     for uid in ALLOWED:
-     try:await app.bot.send_message(uid,f"{delta:+.2f} USD")
+     try:
+      if get_preference(uid,"reminders","on")=="on":
+       await app.bot.send_message(uid,f"{delta:+.2f} USD")
      except Exception:log.exception("balance notification")
   return total
 
