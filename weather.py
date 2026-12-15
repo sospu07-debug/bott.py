@@ -2,7 +2,7 @@
 """Multi-source weather for Amman districts.
 
 Forecasts are model estimates, not station observations. Data are cached for
-30 minutes. Amman Weather's public About/Terms pages identify Open-Meteo and
+5 minutes. Amman Weather's public About/Terms pages identify Open-Meteo and
 MET Norway as its forecast providers; this module uses those public APIs
 rather than scraping Amman Weather pages or private endpoints.
 """
@@ -19,7 +19,7 @@ import requests
 
 log = logging.getLogger("amman_weather")
 TZ = ZoneInfo("Asia/Amman")
-CACHE_SECONDS = 30 * 60
+CACHE_SECONDS = 5 * 60
 TIMEOUT = (5, 18)
 RETRIES = 2
 # Fixed application identity for MET Norway; no Render environment variable needed.
@@ -134,6 +134,14 @@ def _from_open_meteo(data, area, source):
     daily = data.get("daily") or {}
     times = hourly.get("time") or []
     now = datetime.now(TZ)
+    # Prefer the API's current 15-minute model value; reject stale timestamps.
+    raw_current_time = current.get("time")
+    if raw_current_time:
+        current_time = datetime.fromisoformat(raw_current_time)
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=TZ)
+        if abs((now - current_time).total_seconds()) > 1800:
+            raise ValueError("Current weather timestamp is outside the expected interval")
     next_hours = []
     for i, raw in enumerate(times):
         try:
@@ -335,7 +343,7 @@ def _get_model_comparison_locked(area="عمّان", force=False):
         area = "عمّان"
     with _cache_lock:
         cached = _model_cache.get(area)
-        if cached and not force and time.time() - cached["cached_at"] < CACHE_SECONDS:
+        if cached and time.time() - cached["cached_at"] < CACHE_SECONDS:
             return dict(cached["data"])
     lat, lon, altitude = AREAS[area]
     models = [
@@ -352,6 +360,8 @@ def _get_model_comparison_locked(area="عمّان", force=False):
             results.append({
                 "model": label,
                 "temp": current.get("temperature_2m"),
+                "humidity": current.get("relative_humidity_2m"),
+                "time": current.get("time"),
                 "high": _at(daily, "temperature_2m_max", 0),
                 "low": _at(daily, "temperature_2m_min", 0),
                 "rain": _at(daily, "precipitation_probability_max", 0),
@@ -459,5 +469,5 @@ def format_comparison(data):
         lines.append("لا تتوفر بيانات كافية لحساب اختلاف النماذج.")
     if data.get("errors"):
         lines.append("مصادر مقارنة غير متاحة: " + "؛ ".join(data["errors"]))
-    lines.append("بيانات النماذج عبر Open-Meteo.")
+    lines.append("بيانات النماذج عبر Open-Meteo. الاختلاف لا يحدد النموذج الأدق دون قياسات رصد.")
     return "\n".join(lines)
