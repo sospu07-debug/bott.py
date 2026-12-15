@@ -1940,6 +1940,7 @@ async def money_menu(update, context):
         ],
         [InlineKeyboardButton("سجل", callback_data="log_months")],
         [InlineKeyboardButton("رسم بياني للفلوس", callback_data="stats_full_report")],
+        [InlineKeyboardButton("Reset Balance", callback_data="wallet_reset")],
         [InlineKeyboardButton("رجوع", callback_data="back_main")],
     ]
 
@@ -2599,6 +2600,35 @@ async def category_selected(update, context):
             await old.edit_reply_markup(reply_markup=None)
 
     data = query.data
+
+    if data == "wallet_reset":
+        await query.edit_message_text(
+            "هل تريد تصفير الكاش والبنك والدولار؟ ستبقى العمليات السابقة في السجل.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("تأكيد التصفير", callback_data="wallet_reset_confirm"),
+                 InlineKeyboardButton("إلغاء", callback_data="menu_money")]
+            ])
+        )
+        return ConversationHandler.END
+
+    if data == "wallet_reset_confirm":
+        try:
+            # One atomic statement: offset each current balance without deleting history.
+            db_execute(
+                "INSERT INTO transactions (user_id, category, amount, reason, timestamp) "
+                "SELECT user_id, category, -SUM(amount), ?, ? FROM transactions "
+                "WHERE user_id = ? AND category IN ('cash','bank','dollar') "
+                "GROUP BY user_id, category HAVING ABS(SUM(amount)) > 0",
+                ["Reset Balance — تصفير الرصيد", now_amman().isoformat(), int(update.effective_user.id)]
+            )
+        except Exception:
+            traceback.print_exc()
+            await query.edit_message_text("تعذر تصفير الرصيد. تحقق من السجل قبل إعادة المحاولة.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="menu_money")]]))
+            return ConversationHandler.END
+        await query.edit_message_text("تم تصفير الرصيد وحفظ العملية في السجل.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="menu_money")]]))
+        return ConversationHandler.END
 
     # طقس عمّان متعدد المصادر
 
