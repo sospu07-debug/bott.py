@@ -1876,7 +1876,12 @@ async def _show_weather(query, context, force=False):
     area = _weather_area(context)
     data = await asyncio.to_thread(get_weather, area, force)
     text = format_weather_current(data)
-    await query.edit_message_text(text, reply_markup=_weather_keyboard())
+    from telegram.error import BadRequest
+    try:
+        await query.edit_message_text(text, reply_markup=_weather_keyboard())
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
 async def _weather_area_picker(query):
