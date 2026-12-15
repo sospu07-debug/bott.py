@@ -1875,7 +1875,7 @@ def _weather_keyboard():
 async def _show_weather(query, context, force=False):
     area = _weather_area(context)
     data = await asyncio.to_thread(get_weather, area, force)
-    text = format_weather_current(data) + "\\n\\n" + format_weather_today_tomorrow(data)
+    text = format_weather_current(data)
     await query.edit_message_text(text, reply_markup=_weather_keyboard())
 
 
