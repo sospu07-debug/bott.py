@@ -1836,7 +1836,6 @@ async def send_csv(update, context, date_filter, filename):
 def main_keyboard():
     buttons = [
         [InlineKeyboardButton("فلوس", callback_data="menu_money")],
-        [InlineKeyboardButton("Binance", callback_data="binance_menu")],
         [InlineKeyboardButton("ملاحظات", callback_data="menu_notes")],
         [InlineKeyboardButton("صلاة", callback_data="menu_prayer")],
         [InlineKeyboardButton("الالتزام", callback_data="menu_commitment")],
@@ -1938,6 +1937,7 @@ async def money_menu(update, context):
             InlineKeyboardButton("كاش", callback_data="cat_cash"),
             InlineKeyboardButton("دولار", callback_data="cat_dollar"),
         ],
+        [InlineKeyboardButton("Binance", callback_data="binance_menu")],
         [InlineKeyboardButton("سجل", callback_data="log_months")],
         [InlineKeyboardButton("رسم بياني للفلوس", callback_data="stats_full_report")],
         [InlineKeyboardButton("Reset Balance", callback_data="wallet_reset")],
