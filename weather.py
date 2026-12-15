@@ -286,11 +286,20 @@ def _get_weather_locked(area="عمّان", force=False):
     errors = []
     result = None
     try:
-        payload = _open_meteo(lat, lon, altitude, "best_match")
-        result = _from_open_meteo(payload, area, "Open-Meteo Best Match")
+        payload = _open_meteo(lat, lon, altitude, "ecmwf_ifs")
+        result = _from_open_meteo(payload, area, "Open-Meteo ECMWF")
+        result["fallback"] = False
     except Exception as exc:
         errors.append("Open-Meteo: " + str(exc)[:180])
         log.warning("Open-Meteo failed for %s: %s", area, exc)
+
+    if result is None:
+        try:
+            payload = _open_meteo(lat, lon, altitude, "best_match")
+            result = _from_open_meteo(payload, area, "Open-Meteo Best Match")
+            result["fallback"] = True
+        except Exception as exc:
+            errors.append("Best Match: " + str(exc)[:180])
 
     if result is None:
         try:
