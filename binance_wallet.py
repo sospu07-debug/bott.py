@@ -114,7 +114,7 @@ SECRET=os.getenv("BINANCE_API_SECRET") or _FILE_KEYS.get("BINANCE_API_SECRET",""
 BASE=(os.getenv("BINANCE_API_BASE") or _FILE_KEYS.get("BINANCE_API_BASE") or "https://api.binance.com").rstrip("/")
 _allowed=os.getenv("BINANCE_ALLOWED_USER_IDS") or _FILE_KEYS.get("BINANCE_ALLOWED_USER_IDS","")
 ALLOWED={int(x.strip()) for x in _allowed.split(",") if x.strip()}
-INTERVAL=max(60,int(os.getenv("BINANCE_SYNC_SECONDS","60")))
+INTERVAL=1800
 FLOW_INTERVAL=max(60,int(os.getenv("BINANCE_FLOW_SYNC_SECONDS","60")))
 BALANCE_CHANGES=[]
 S=requests.Session()
@@ -210,10 +210,10 @@ def sync_balances():
  out["Funding"]=save("Funding",api("POST","/sapi/v1/asset/get-funding-asset",{}),ts)
  for name,path in (("Earn Flexible","/sapi/v1/simple-earn/flexible/position"),("Earn Locked","/sapi/v1/simple-earn/locked/position")):
   try:out[name]=save(name,api("GET",path,{"current":1,"size":100}).get("rows",[]),ts);available_wallets.add(name)
-  except Exception as e:log.warning("%s unavailable: %s",name,e);out[name]=[]
+  except Exception as e:log.warning("%s unavailable: %s",name,e)
  for name,host,path in (("USD-M Futures","https://fapi.binance.com","/fapi/v3/balance"),("COIN-M Futures","https://dapi.binance.com","/dapi/v1/balance")):
   try:out[name]=save(name,api("GET",path,{},host),ts);available_wallets.add(name)
-  except Exception as e:log.warning("%s unavailable: %s",name,e);out[name]=[]
+  except Exception as e:log.warning("%s unavailable: %s",name,e)
  current={}
  for wallet,items in out.items():
   for asset,amount,value in items:current[(wallet,asset)]=amount
@@ -311,7 +311,7 @@ def menu():
  [InlineKeyboardButton("الرصيد",callback_data="bn_balance")],
  [InlineKeyboardButton("🔄 تحديث الآن",callback_data="bn_refresh")],
  [InlineKeyboardButton("الأرباح والخسائر",callback_data="bn_pnl")],
- [InlineKeyboardButton("رجوع",callback_data="back_main")]])
+ [InlineKeyboardButton("رجوع",callback_data="back_money")]])
 
 def authorized(update):
  return bool(update.effective_user and ALLOWED and update.effective_user.id in ALLOWED)
@@ -326,19 +326,10 @@ async def callback(update,context):
  if not authorized(update):await q.answer("غير مصرح",show_alert=True);return
  await q.answer();k=q.data
  if k=="bn_refresh":
-  await q.edit_message_text("⏳ جاري تحديث بيانات Binance...")
+  await q.edit_message_text("جاري تحديث بيانات Binance...")
   try:
-   await asyncio.to_thread(sync_balances);events=await asyncio.to_thread(sync_flows);await asyncio.to_thread(sync_income)
-   await asyncio.to_thread(save_portfolio_value)
-   for ek,kind,x in events:
-    with conn() as c:sent=c.execute("SELECT 1 FROM bw_notified WHERE event_key=?",(ek,)).fetchone()
-    if not sent:
-     msg=f"🔔 Binance {kind}\n{x.get('coin',x.get('asset',''))} {x.get('amount','')}\nالحالة: {x.get('status','غير محدد')}\n{local(x.get('insertTime',x.get('applyTime',x.get('timestamp',0))))}"
-     for uid in ALLOWED:
-      try:await context.bot.send_message(uid,msg)
-      except Exception:log.exception("Telegram notify")
-     with conn() as c:c.execute("INSERT OR IGNORE INTO bw_notified VALUES(?,?)",(ek,int(time.time())))
-   await q.edit_message_text("✅ تمت المزامنة",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 تحديث الآن",callback_data="bn_refresh")],[InlineKeyboardButton("عرض الرصيد",callback_data="bn_balance")],[InlineKeyboardButton("رجوع",callback_data="back_main")]]))
+   total=await refresh_total(context.application)
+   await q.edit_message_text(f"Binance: ${total:,.2f}",reply_markup=menu())
   except Exception as e:
    log.exception("manual sync")
    await q.edit_message_text(f"فشل التحديث: {str(e)[:250]}",reply_markup=menu())
@@ -365,32 +356,37 @@ async def callback(update,context):
   text=f"📅 التقارير تعتمد على اللقطات المحفوظة منذ تشغيل المزامنة. عدد اللقطات: {n}. لا تتوفر مقارنة تاريخية موثوقة قبل أول لقطة."
  await q.edit_message_text(text[:4000],reply_markup=menu())
 
+async def refresh_total(app):
+ lock=app.bot_data.setdefault("binance_refresh_lock",asyncio.Lock())
+ async with lock:
+  out=await asyncio.to_thread(sync_balances)
+  # Compare only complete, priced snapshots to avoid false withdrawal alerts.
+  expected={"Spot","Funding","Earn Flexible","Earn Locked","USD-M Futures","COIN-M Futures"}
+  if set(out)!=expected or any(v is None for items in out.values() for _,_,v in items):
+   raise RuntimeError("Incomplete Binance balance")
+  total=round(sum(v for items in out.values() for _,_,v in items),2)
+  def record():
+   with conn() as db:
+    row=db.execute("SELECT value FROM bw_state WHERE name='alert_total_usd'").fetchone()
+    db.execute("INSERT OR REPLACE INTO bw_portfolio VALUES(?,?)",(int(time.time()),total))
+    db.execute("INSERT OR REPLACE INTO bw_state VALUES('alert_total_usd',?)",(str(total),))
+    return float(row["value"]) if row else None
+  previous=await asyncio.to_thread(record)
+  if previous is not None:
+   delta=round(total-previous,2)
+   if delta:
+    for uid in ALLOWED:
+     try:await app.bot.send_message(uid,f"{delta:+.2f} USD")
+     except Exception:log.exception("balance notification")
+  return total
+
 async def background(app):
- last_flow=0
  while True:
   try:
    if KEY and SECRET:
-    await asyncio.to_thread(sync_balances)
-    await asyncio.to_thread(save_portfolio_value)
-    for wallet,asset,before,after,delta in BALANCE_CHANGES:
-     direction="زيادة" if delta>0 else "نقصان"
-     msg=(f"🔔 تغير رصيد Binance\\nالمحفظة: {wallet}\\nالعملة: {asset}\\n"
-          f"التغيير: {direction} {abs(delta):.10g} {asset}\\n"
-          f"السابق: {before:.10g}\\nالحالي: {after:.10g}")
-     for uid in ALLOWED:
-      try:await app.bot.send_message(uid,msg)
-      except Exception:log.exception("balance notification")
-    now=time.time()
-    if now-last_flow>=FLOW_INTERVAL:
-     events=await asyncio.to_thread(sync_flows);await asyncio.to_thread(sync_income);last_flow=now
-     for ek,kind,x in events:
-      with conn() as c:sent=c.execute("SELECT 1 FROM bw_notified WHERE event_key=?",(ek,)).fetchone()
-      if not sent:
-       msg=f"🔔 Binance {kind}\\n{x.get('coin',x.get('asset',''))} {x.get('amount','')}\\nالحالة: {x.get('status','غير محدد')}\\n{local(x.get('insertTime',x.get('applyTime',x.get('timestamp',0))))}"
-       for uid in ALLOWED:
-        try:await app.bot.send_message(uid,msg)
-        except Exception:log.exception("Telegram notify")
-       with conn() as c:c.execute("INSERT OR IGNORE INTO bw_notified VALUES(?,?)",(ek,int(time.time())))
+    await refresh_total(app)
+    await asyncio.to_thread(sync_flows)
+    await asyncio.to_thread(sync_income)
   except Exception:log.exception("background Binance sync")
   await asyncio.sleep(INTERVAL)
 
