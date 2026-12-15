@@ -1833,18 +1833,34 @@ async def send_csv(update, context, date_filter, filename):
 # القوائم الرئيسية
 # ============================================================
 
-def main_keyboard():
-    buttons = [
-        [InlineKeyboardButton("فلوس", callback_data="menu_money")],
-        [InlineKeyboardButton("ملاحظات", callback_data="menu_notes")],
-        [InlineKeyboardButton("صلاة", callback_data="menu_prayer")],
-        [InlineKeyboardButton("الالتزام", callback_data="menu_commitment")],
-        [InlineKeyboardButton("تمرين", callback_data="menu_exercises")],
-        [InlineKeyboardButton("الوزن والطول", callback_data="menu_body")],
-        [InlineKeyboardButton("🌤️ طقس عمّان", callback_data="weather_open")],
+from binance_wallet import get_preference, set_preference
+
+def main_keyboard(user_id=None):
+    en = user_id is not None and get_preference(user_id, "language", "ar") == "en"
+    entries = [
+        ("فلوس", "Money", "menu_money"),
+        ("ملاحظات", "Notes", "menu_notes"),
+        ("صلاة", "Prayer", "menu_prayer"),
+        ("الالتزام", "Commitments", "menu_commitment"),
+        ("تمرين", "Workout", "menu_exercises"),
+        ("الوزن والطول", "Weight & Height", "menu_body"),
+        ("طقس عمّان", "Amman Weather", "weather_open"),
+        ("إعدادات", "Settings", "settings_open"),
     ]
-    flat = [button for row in buttons for button in row]
-    return InlineKeyboardMarkup([flat[i:i+3] for i in range(0, len(flat), 3)])
+    flat = [InlineKeyboardButton(e if en else a, callback_data=k) for a,e,k in entries]
+    return InlineKeyboardMarkup([flat[i:i+3] for i in range(0,len(flat),3)])
+
+def main_title(uid):
+    return "Main Menu" if get_preference(uid,"language","ar")=="en" else "القائمة الرئيسية"
+
+async def settings_menu(query, uid):
+    en = get_preference(uid,"language","ar")=="en"
+    enabled = get_preference(uid,"reminders","on")=="on"
+    await query.edit_message_text("Settings" if en else "الإعدادات", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("العربية",callback_data="settings_ar"),InlineKeyboardButton("English",callback_data="settings_en")],
+        [InlineKeyboardButton(("Notifications: " + ("ON" if enabled else "OFF")) if en else ("إرسال التذكيرات: " + ("مفعّل" if enabled else "متوقف")),callback_data="settings_toggle")],
+        [InlineKeyboardButton("Back" if en else "رجوع",callback_data="back_main")]
+    ]))
 
 
 async def exercises_menu(query, user_id):
@@ -1897,8 +1913,8 @@ async def _weather_area_picker(query):
 async def start(update, context):
     await _stop_habit_live(update.effective_user.id)
     await update.message.reply_text(
-        "القائمة الرئيسية",
-        reply_markup=main_keyboard()
+        main_title(update.effective_user.id),
+        reply_markup=main_keyboard(update.effective_user.id)
     )
 
 
@@ -2584,7 +2600,7 @@ async def category_selected(update, context):
         from telegram import CallbackQuery
         old = query.message
         if query.data == "back_main":
-            await old.reply_text("القائمة الرئيسية", reply_markup=main_keyboard())
+            await old.reply_text(main_title(update.effective_user.id), reply_markup=main_keyboard(update.effective_user.id))
             try:
                 await old.delete()
             except Exception:
@@ -2605,6 +2621,19 @@ async def category_selected(update, context):
             await old.edit_reply_markup(reply_markup=None)
 
     data = query.data
+
+    if data.startswith("settings_"):
+        uid = update.effective_user.id
+        if data in ("settings_ar","settings_en"):
+            set_preference(uid,"language",data[-2:])
+        elif data == "settings_toggle":
+            set_preference(uid,"reminders","off" if get_preference(uid,"reminders","on")=="on" else "on")
+        try:
+            await settings_menu(query,uid)
+        except Exception as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        return ConversationHandler.END
 
     if data == "wallet_reset":
         await query.edit_message_text(
@@ -2900,8 +2929,8 @@ async def category_selected(update, context):
 
     if data == "back_main":
         await query.edit_message_text(
-            "القائمة الرئيسية",
-            reply_markup=main_keyboard()
+            main_title(update.effective_user.id),
+            reply_markup=main_keyboard(update.effective_user.id)
         )
         return ConversationHandler.END
 
