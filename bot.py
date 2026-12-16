@@ -4,6 +4,8 @@ import sys
 import asyncio
 import threading
 import traceback
+import uuid
+from decimal import Decimal, InvalidOperation
 import calendar
 from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -358,6 +360,13 @@ def init_db():
 
     db_execute_many(statements)
 
+    # Mark daily-expense wallet entries without changing existing balances.
+    tx_columns = {str(row[1]).lower() for row in db_execute("PRAGMA table_info(transactions)") if len(row) > 1}
+    if "daily_op" not in tx_columns:
+        db_execute("ALTER TABLE transactions ADD COLUMN daily_op TEXT")
+    db_execute("CREATE UNIQUE INDEX IF NOT EXISTS transactions_daily_op_idx ON transactions(user_id, daily_op, category) WHERE daily_op IS NOT NULL")
+    db_execute("CREATE INDEX IF NOT EXISTS transactions_daily_date_idx ON transactions(user_id, timestamp) WHERE daily_op IS NOT NULL")
+
     # ترحيل قواعد البيانات القديمة: CREATE TABLE IF NOT EXISTS لا يضيف
     # الأعمدة الجديدة إلى جدول debts إذا كان موجوداً من إصدار سابق.
     debt_columns = db_execute("PRAGMA table_info(debts)")
@@ -426,6 +435,66 @@ def add_transaction(user_id, category, amount, reason):
     )
 
 
+def get_daily_totals(uid, date):
+    rows = db_execute(
+        "SELECT COALESCE(ROUND(SUM(CASE WHEN amount>0 THEN amount ELSE 0 END)*100),0),"
+        "COALESCE(ROUND(SUM(CASE WHEN amount<0 THEN -amount ELSE 0 END)*100),0) "
+        "FROM transactions WHERE user_id=? AND daily_op IS NOT NULL AND substr(timestamp,1,10)=?",
+        [int(uid), date],
+    )
+    return tuple(int(x) for x in rows[0]) if rows else (0, 0)
+
+
+def get_daily_operation_id(uid, tx_id):
+    rows = db_execute("SELECT daily_op FROM transactions WHERE user_id=? AND id=?", [int(uid), int(tx_id)])
+    return rows[0][0] if rows else None
+
+
+def save_daily_operation(uid, day, token, kind, cents, source=None):
+    # Compute the daily cash allowance and insert BOTH wallet rows atomically.
+    # Retrying the same operation token must not charge the balance twice.
+    if kind not in ("add", "spend") or source not in (None, "cash", "bank") or cents <= 0:
+        raise ValueError("Invalid daily operation")
+    timestamp = now_amman().isoformat()
+    if timestamp[:10] != day:
+        raise ValueError("انتقلنا ليوم جديد. سجّل العملية من جديد.")
+    if kind == "add":
+        sql = (
+            "INSERT INTO transactions(user_id,category,amount,reason,timestamp,daily_op) "
+            "SELECT ?, 'cash', ?, 'مصروف يومي - دخل', ?, ? "
+            "WHERE NOT EXISTS(SELECT 1 FROM transactions WHERE user_id=? AND daily_op=?) "
+            "RETURNING category,amount"
+        )
+        args = [int(uid), cents / 100, timestamp, token, int(uid), token]
+    else:
+        sql = """
+            WITH available AS (
+                SELECT MAX(0,CAST(COALESCE(ROUND(SUM(amount)*100),0) AS INTEGER)) AS cents
+                FROM transactions WHERE user_id=? AND daily_op IS NOT NULL AND substr(timestamp,1,10)=?
+            ), allocation AS (
+                SELECT CASE WHEN ?='cash' THEN ? ELSE MIN(?,cents) END AS cash_cents,
+                       ? AS total_cents, cents AS available_cents
+                FROM available
+            ), parts AS (
+                SELECT 'cash' AS category, cash_cents AS amount_cents FROM allocation
+                UNION ALL
+                SELECT 'bank', total_cents-cash_cents FROM allocation WHERE ?='bank'
+            )
+            INSERT INTO transactions(user_id,category,amount,reason,timestamp,daily_op)
+            SELECT ?, category, -amount_cents/100.0, 'مصروف يومي - صرف', ?, ? FROM parts
+            WHERE amount_cents>0
+              AND (? IS NOT NULL OR (SELECT total_cents<=available_cents FROM allocation))
+              AND NOT EXISTS(SELECT 1 FROM transactions WHERE user_id=? AND daily_op=?)
+            RETURNING category,amount
+        """
+        args = [int(uid), day, source, cents, cents, cents, source, int(uid), timestamp, token, source, int(uid), token]
+    result = db_execute(sql, args)
+    if not result:
+        # A repeated Telegram callback or an uncertain network response.
+        result = db_execute("SELECT category,amount FROM transactions WHERE user_id=? AND daily_op=?", [int(uid), token])
+    return result
+
+
 def get_transaction_by_id(tx_id, user_id):
     rows = db_execute(
         "SELECT id, category, amount, reason, timestamp "
@@ -448,7 +517,7 @@ def update_transaction(
 ):
     tx = get_transaction_by_id(tx_id, user_id)
 
-    if not tx:
+    if not tx or get_daily_operation_id(user_id, tx_id):
         return False
 
     _, old_cat, old_amt, old_reason, _ = tx
@@ -474,9 +543,10 @@ def update_transaction(
 
 
 def delete_transaction(tx_id, user_id):
+    # A split daily expense is one operation: delete both wallet legs together.
     db_execute(
-        "DELETE FROM transactions WHERE id = ? AND user_id = ?",
-        [int(tx_id), int(user_id)]
+        "DELETE FROM transactions WHERE user_id=? AND (id=? OR daily_op=(SELECT daily_op FROM transactions WHERE id=? AND user_id=?))",
+        [int(user_id), int(tx_id), int(tx_id), int(user_id)]
     )
 
 
@@ -2077,6 +2147,7 @@ async def _weather_area_picker(query):
 
 
 async def start(update, context):
+    context.user_data.pop("daily_pending", None)
     uid = update.effective_user.id
     await _stop_habit_live(uid)
     await show_main(update.message, context, uid)
@@ -2113,6 +2184,160 @@ def _wallet_distribution(balances, rate):
     return output, caption
 
 
+def daily_money(cents):
+    return "{:.2f} د.أ".format(cents / 100)
+
+
+async def show_daily_menu(query, context, uid, notice=""):
+    context.user_data.pop("daily_pending", None)
+    day = now_amman().date().isoformat()
+    income, spent = await asyncio.to_thread(get_daily_totals, uid, day)
+    difference = income - spent
+    text = (
+        "مصروف يومي\n" + day +
+        "\n\nالدخل اليومي: " + daily_money(income) +
+        "\nالمصروف اليومي: " + daily_money(spent) +
+        "\nالمتبقي: " + daily_money(max(0, difference)) +
+        ("\nالعجز: " + daily_money(-difference) if difference < 0 else "")
+    )
+    if notice:
+        text += "\n\n" + notice
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("إضافة دخل", callback_data="daily_add"),
+         InlineKeyboardButton("تسجيل صرف", callback_data="daily_spend")],
+        [InlineKeyboardButton("رجوع", callback_data="menu_money")],
+    ])
+    await query.edit_message_text(text, reply_markup=markup)
+
+
+async def show_daily_keypad(query, pending, notice=""):
+    token = pending["token"]
+    prefix = "daily_key_" + token + "_"
+    rows = [[InlineKeyboardButton(str(n), callback_data=prefix+str(n)) for n in group] for group in ((1,2,3),(4,5,6),(7,8,9))]
+    rows.append([InlineKeyboardButton("حذف", callback_data=prefix+"back"),
+                 InlineKeyboardButton("0", callback_data=prefix+"0"),
+                 InlineKeyboardButton(".", callback_data=prefix+"dot")])
+    rows.append([InlineKeyboardButton("تأكيد", callback_data=prefix+"done"),
+                 InlineKeyboardButton("إلغاء", callback_data="daily_menu")])
+    label = "أدخل مبلغ الدخل" if pending["kind"] == "add" else "أدخل مبلغ الصرف"
+    text = label + "\n\nالمبلغ: " + (pending["buffer"] or "0") + " د.أ"
+    if notice:
+        text += "\n" + notice
+    from telegram.error import BadRequest
+    try:
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+async def choose_daily_source(query, pending, remaining, notice=""):
+    amount = pending["cents"]
+    used = min(remaining, amount)
+    extra = amount - used
+    text = ("المبلغ المطلوب: " + daily_money(amount) +
+            "\nمن دخل اليوم: " + daily_money(used) +
+            "\nالمبلغ الزائد: " + daily_money(extra) +
+            "\n\nمن وين بدك تخصم المبلغ الزائد؟")
+    if notice:
+        text += "\n" + notice
+    prefix = "daily_pay_" + pending["token"] + "_"
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("كاش", callback_data=prefix+"cash"),
+         InlineKeyboardButton("بنك", callback_data=prefix+"bank")],
+        [InlineKeyboardButton("إلغاء", callback_data="daily_menu")],
+    ]))
+
+
+async def daily_callback(update, context, query):
+    uid = update.effective_user.id
+    data = query.data
+    if data == "daily_menu":
+        await show_daily_menu(query, context, uid)
+        return ConversationHandler.END
+    if data in ("daily_add", "daily_spend"):
+        pending = {
+            "kind": "add" if data == "daily_add" else "spend",
+            "token": uuid.uuid4().hex[:20], "buffer": "",
+            "date": now_amman().date().isoformat(),
+        }
+        context.user_data["daily_pending"] = pending
+        await show_daily_keypad(query, pending)
+        return ConversationHandler.END
+
+    pending = context.user_data.get("daily_pending")
+    parts = data.split("_", 3)
+    if not pending or len(parts) != 4 or parts[2] != pending["token"]:
+        return ConversationHandler.END
+    if pending["date"] != now_amman().date().isoformat():
+        await show_daily_menu(query, context, uid, "بدأ يوم جديد. سجّل العملية مرة ثانية.")
+        return ConversationHandler.END
+    source = None
+    if parts[1] == "key":
+        key = parts[3]
+        value = pending["buffer"]
+        if pending.get("choosing"):
+            return ConversationHandler.END
+        if key in tuple(str(n) for n in range(10)):
+            if len(value) < 12 and ("." not in value or len(value.split(".")[1]) < 2):
+                pending["buffer"] = value + key
+        elif key == "back":
+            pending["buffer"] = value[:-1]
+        elif key == "dot":
+            if "." not in value:
+                pending["buffer"] = (value or "0") + "."
+        elif key == "done":
+            try:
+                amount = Decimal(value)
+                if not amount.is_finite() or amount <= 0 or amount > Decimal("99999999.99"):
+                    raise ValueError
+                pending["cents"] = int(amount * 100)
+            except (InvalidOperation, ValueError):
+                await show_daily_keypad(query, pending, "أدخل مبلغاً أكبر من صفر.")
+                return ConversationHandler.END
+            if pending["kind"] == "spend":
+                income, spent = await asyncio.to_thread(get_daily_totals, uid, pending["date"])
+                remaining = max(0, income - spent)
+                if pending["cents"] > remaining:
+                    pending["choosing"] = True
+                    await choose_daily_source(query, pending, remaining)
+                    return ConversationHandler.END
+        else:
+            return ConversationHandler.END
+        if key != "done":
+            await show_daily_keypad(query, pending)
+            return ConversationHandler.END
+    elif parts[1] == "pay" and pending.get("choosing") and parts[3] in ("cash", "bank"):
+        source = parts[3]
+    else:
+        return ConversationHandler.END
+
+    try:
+        entries = await asyncio.to_thread(
+            save_daily_operation, uid, pending["date"], pending["token"],
+            pending["kind"], pending["cents"], source
+        )
+    except Exception:
+        traceback.print_exc()
+        # Preserve the token so retrying the same confirmation is safe.
+        if pending.get("choosing"):
+            income, spent = await asyncio.to_thread(get_daily_totals, uid, pending["date"])
+            await choose_daily_source(query, pending, max(0, income-spent), "تعذر تأكيد الحفظ. حاول مرة أخرى.")
+        else:
+            await show_daily_keypad(query, pending, "تعذر تأكيد الحفظ. حاول مرة أخرى.")
+        return ConversationHandler.END
+    if not entries:
+        income, spent = await asyncio.to_thread(get_daily_totals, uid, pending["date"])
+        pending["choosing"] = True
+        await choose_daily_source(query, pending, max(0, income-spent))
+        return ConversationHandler.END
+    details = []
+    for category, amount in entries:
+        details.append("{}: {:+.2f} د.أ".format(CAT_NAMES.get(category, category), float(amount)))
+    await show_daily_menu(query, context, uid, "تم التسجيل\n" + "\n".join(details))
+    return ConversationHandler.END
+
+
 async def money_menu(update, context):
     query = update.callback_query
     user_id = update.effective_user.id
@@ -2123,6 +2348,7 @@ async def money_menu(update, context):
             InlineKeyboardButton("دولار", callback_data="cat_dollar"),
         ],
         [InlineKeyboardButton("Binance", callback_data="binance_menu")],
+        [InlineKeyboardButton("مصروف يومي", callback_data="daily_menu")],
         [InlineKeyboardButton("سجل", callback_data="log_months")],
         [InlineKeyboardButton("رسم بياني للفلوس", callback_data="stats_full_report")],
         [InlineKeyboardButton("Reset Balance", callback_data="wallet_reset")],
@@ -2757,6 +2983,7 @@ async def category_selected(update, context):
     query = update.callback_query
     await query.answer()
     if query.data == "back_main":
+        context.user_data.pop("daily_pending", None)
         await show_main(query.message, context, update.effective_user.id, replace=True)
         return ConversationHandler.END
     if query.message and query.message.photo:
@@ -2777,6 +3004,10 @@ async def category_selected(update, context):
             await old.edit_reply_markup(reply_markup=None)
 
     data = query.data
+
+    if data.startswith("daily_"):
+        return await daily_callback(update, context, query)
+    context.user_data.pop("daily_pending", None)
 
     if data.startswith("settings_"):
         uid = update.effective_user.id
@@ -3859,6 +4090,9 @@ async def category_selected(update, context):
             )
             return ConversationHandler.END
 
+        if await asyncio.to_thread(get_daily_operation_id, update.effective_user.id, tx_id):
+            await show_transaction_detail(query, update.effective_user.id, tx_id)
+            return ConversationHandler.END
         _, cat, amt, reason, ts = tx
 
         kb = [
@@ -4565,11 +4799,16 @@ async def show_transaction_detail(query, user_id, tx_id):
         "اختر إجراء:"
     )
 
-    kb = [
-        [InlineKeyboardButton("تعديل", callback_data="edit_" + str(tx_id))],
-        [InlineKeyboardButton("حذف", callback_data="del_" + str(tx_id))],
+    daily = await asyncio.to_thread(get_daily_operation_id, user_id, tx_id)
+    kb = []
+    if not daily:
+        kb.append([InlineKeyboardButton("تعديل", callback_data="edit_" + str(tx_id))])
+    else:
+        msg += "\nعملية مصروف يومي: الحذف يشمل كامل العملية."
+    kb.extend([
+        [InlineKeyboardButton("حذف العملية" if daily else "حذف", callback_data="del_" + str(tx_id))],
         [InlineKeyboardButton("رجوع", callback_data="day_" + ts[:10])],
-    ]
+    ])
 
     await query.edit_message_text(
         msg,
