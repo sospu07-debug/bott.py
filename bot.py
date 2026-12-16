@@ -262,6 +262,14 @@ def db_execute_many(statements):
 def init_db():
     statements = [
         (
+            "CREATE TABLE IF NOT EXISTS welcome_settings ("
+            "user_id INTEGER PRIMARY KEY,"
+            "enabled INTEGER NOT NULL DEFAULT 0,"
+            "welcome_text TEXT NOT NULL DEFAULT '',"
+            "photo_file_id TEXT NOT NULL DEFAULT '')",
+            None
+        ),
+        (
             "CREATE TABLE IF NOT EXISTS transactions ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT,"
             "user_id INTEGER,"
@@ -1584,8 +1592,9 @@ KIND_AR = {
     HABIT_HOUR,
     DEBT_TYPE, DEBT_NAME, DEBT_AMOUNT, DEBT_CURRENCY, DEBT_DATE, DEBT_NOTES,
     DEBT_PAYMENT_AMOUNT, DEBT_EDIT_FIELD, DEBT_EDIT_VALUE,
-    EXERCISE_NAME, EXERCISE_MODE, EXERCISE_SETS, EXERCISE_VALUE
-) = range(27)
+    EXERCISE_NAME, EXERCISE_MODE, EXERCISE_SETS, EXERCISE_VALUE,
+    WELCOME_TEXT, WELCOME_PHOTO
+) = range(29)
 
 
 CAT_NAMES = {
@@ -1859,8 +1868,125 @@ async def settings_menu(query, uid):
     await query.edit_message_text("Settings" if en else "الإعدادات", reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("العربية",callback_data="settings_ar"),InlineKeyboardButton("English",callback_data="settings_en")],
         [InlineKeyboardButton(("Notifications: " + ("ON" if enabled else "OFF")) if en else ("إرسال التذكيرات: " + ("مفعّل" if enabled else "متوقف")),callback_data="settings_toggle")],
+        [InlineKeyboardButton("Welcome message" if en else "رسالة الترحيب",callback_data="settings_welcome")],
         [InlineKeyboardButton("Back" if en else "رجوع",callback_data="back_main")]
     ]))
+
+
+def get_welcome_settings(uid):
+    rows = db_execute(
+        "SELECT enabled, welcome_text, photo_file_id FROM welcome_settings WHERE user_id=?",
+        [int(uid)],
+    )
+    if not rows:
+        return False, "", ""
+    enabled, text, photo = rows[0]
+    return bool(enabled), text or "", photo or ""
+
+
+def save_welcome_setting(uid, field, value):
+    if field not in ("enabled", "welcome_text", "photo_file_id"):
+        raise ValueError("Invalid welcome field")
+    db_execute(
+        "INSERT INTO welcome_settings (user_id, {field}) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET {field}=excluded.{field}".format(field=field),
+        [int(uid), value],
+    )
+
+
+def welcome_label(uid, ar, en):
+    return en if get_preference(uid, "language", "ar") == "en" else ar
+
+
+async def welcome_panel(uid):
+    enabled, text, photo = await asyncio.to_thread(get_welcome_settings, uid)
+    en = get_preference(uid, "language", "ar") == "en"
+    def tr(ar, english):
+        return english if en else ar
+    status = tr("مفعّل", "On") if enabled else tr("متوقف", "Off")
+    title = tr("رسالة الترحيب", "Welcome message")
+    description = "\n".join([
+        title, tr("الحالة: ", "Status: ") + status,
+        tr("النص: ", "Text: ") + (tr("محفوظ", "Saved") if text else tr("غير محدد", "Not set")),
+        tr("الصورة: ", "Photo: ") + (tr("محفوظة", "Saved") if photo else tr("غير محددة", "Not set")),
+        tr("تظهر عند الضغط على /start.", "Shown when you send /start."),
+    ])
+    keyboard = [
+        [InlineKeyboardButton(tr("إيقاف الترحيب", "Disable welcome") if enabled else tr("تفعيل الترحيب", "Enable welcome"), callback_data="settings_welcome_toggle")],
+        [InlineKeyboardButton(tr("تغيير النص", "Change text"), callback_data="settings_welcome_text")],
+        [InlineKeyboardButton(tr("تغيير الصورة", "Change photo"), callback_data="settings_welcome_photo")],
+    ]
+    if text:
+        keyboard.append([InlineKeyboardButton(tr("حذف النص", "Remove text"), callback_data="settings_welcome_clear_text")])
+    if photo:
+        keyboard.append([InlineKeyboardButton(tr("حذف الصورة", "Remove photo"), callback_data="settings_welcome_clear_photo")])
+    keyboard.append([InlineKeyboardButton(tr("رجوع", "Back"), callback_data="settings_open")])
+    return description, InlineKeyboardMarkup(keyboard)
+
+
+async def welcome_input_prompt(query, uid, photo=False):
+    text = welcome_label(uid,
+        "أرسل الصورة الآن كصورة من معرض الصور." if photo else "أرسل نص رسالة الترحيب الآن.",
+        "Send the photo now as a regular photo." if photo else "Send the welcome message text now.")
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+        welcome_label(uid, "إلغاء", "Cancel"), callback_data="settings_welcome"
+    )]])
+    await query.edit_message_text(text, reply_markup=keyboard)
+    return WELCOME_PHOTO if photo else WELCOME_TEXT
+
+
+async def welcome_input(update, context, photo=False):
+    uid = update.effective_user.id
+    message = update.message
+    if photo:
+        if not message.photo:
+            await message.reply_text(welcome_label(uid, "أرسل صورة من المعرض أو اضغط إلغاء.", "Please send a regular photo or press Cancel."))
+            return WELCOME_PHOTO
+        field, value = "photo_file_id", message.photo[-1].file_id
+    else:
+        value = (message.text or "").strip()
+        if not value or len(value.encode("utf-16-le")) // 2 > 4096:
+            await message.reply_text(welcome_label(uid, "أرسل نصاً غير فارغ لا يتجاوز 4096 حرفاً.", "Send non-empty text of at most 4096 characters."))
+            return WELCOME_TEXT
+        field = "welcome_text"
+    try:
+        await asyncio.to_thread(save_welcome_setting, uid, field, value)
+    except Exception:
+        traceback.print_exc()
+        await message.reply_text(welcome_label(uid, "تعذر الحفظ، حاول مرة أخرى.", "Could not save. Please try again."))
+        return WELCOME_PHOTO if photo else WELCOME_TEXT
+    description, keyboard = await welcome_panel(uid)
+    await message.reply_text(welcome_label(uid, "تم الحفظ.\n\n", "Saved.\n\n") + description, reply_markup=keyboard)
+    return ConversationHandler.END
+
+
+async def welcome_text_input(update, context):
+    return await welcome_input(update, context)
+
+
+async def welcome_photo_input(update, context):
+    return await welcome_input(update, context, photo=True)
+
+
+async def send_welcome(message, uid):
+    try:
+        enabled, text, photo = await asyncio.to_thread(get_welcome_settings, uid)
+    except Exception:
+        traceback.print_exc()
+        return
+    if not enabled:
+        return
+    if photo:
+        try:
+            if text and len(text.encode("utf-16-le")) // 2 <= 1024:
+                await message.reply_photo(photo=photo, caption=text)
+                return
+            await message.reply_photo(photo=photo)
+        except Exception:
+            # Keep the main menu accessible even if Telegram rejects a saved photo.
+            traceback.print_exc()
+    if text:
+        await message.reply_text(text)
 
 
 async def exercises_menu(query, user_id):
@@ -1911,11 +2037,17 @@ async def _weather_area_picker(query):
 
 
 async def start(update, context):
-    await _stop_habit_live(update.effective_user.id)
+    uid = update.effective_user.id
+    await _stop_habit_live(uid)
+    try:
+        await send_welcome(update.message, uid)
+    except Exception:
+        traceback.print_exc()
     await update.message.reply_text(
-        main_title(update.effective_user.id),
-        reply_markup=main_keyboard(update.effective_user.id)
+        main_title(uid),
+        reply_markup=main_keyboard(uid)
     )
+    return ConversationHandler.END
 
 
 def _wallet_distribution(balances, rate):
@@ -2624,6 +2756,26 @@ async def category_selected(update, context):
 
     if data.startswith("settings_"):
         uid = update.effective_user.id
+        if data.startswith("settings_welcome"):
+            if data == "settings_welcome_text":
+                return await welcome_input_prompt(query, uid)
+            if data == "settings_welcome_photo":
+                return await welcome_input_prompt(query, uid, photo=True)
+            try:
+                if data == "settings_welcome_toggle":
+                    enabled, _, _ = await asyncio.to_thread(get_welcome_settings, uid)
+                    await asyncio.to_thread(save_welcome_setting, uid, "enabled", int(not enabled))
+                elif data == "settings_welcome_clear_text":
+                    await asyncio.to_thread(save_welcome_setting, uid, "welcome_text", "")
+                elif data == "settings_welcome_clear_photo":
+                    await asyncio.to_thread(save_welcome_setting, uid, "photo_file_id", "")
+                description, keyboard = await welcome_panel(uid)
+                await query.edit_message_text(description, reply_markup=keyboard)
+            except Exception as exc:
+                if "message is not modified" not in str(exc).lower():
+                    traceback.print_exc()
+                    await query.message.reply_text(welcome_label(uid, "تعذر تحديث إعدادات الترحيب. حاول مرة أخرى.", "Could not update welcome settings. Please try again."))
+            return ConversationHandler.END
         if data in ("settings_ar","settings_en"):
             set_preference(uid,"language",data[-2:])
         elif data == "settings_toggle":
@@ -4802,6 +4954,14 @@ def main():
         ],
 
         states={
+            WELCOME_TEXT: [
+                MessageHandler(~filters.COMMAND, welcome_text_input),
+                CallbackQueryHandler(category_selected),
+            ],
+            WELCOME_PHOTO: [
+                MessageHandler(~filters.COMMAND, welcome_photo_input),
+                CallbackQueryHandler(category_selected),
+            ],
             CHOOSE_ACTION: [
                 CallbackQueryHandler(category_selected)
             ],
@@ -4914,6 +5074,7 @@ def main():
         },
 
         fallbacks=[
+            CommandHandler("start", start),
             CommandHandler("cancel", cancel)
         ],
 
