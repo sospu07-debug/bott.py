@@ -2,9 +2,8 @@
 """Multi-source weather for Amman districts.
 
 Forecasts are model estimates, not station observations. Data are cached for
-5 minutes. Amman Weather's public About/Terms pages identify Open-Meteo and
-MET Norway as its forecast providers; this module uses those public APIs
-rather than scraping Amman Weather pages or private endpoints.
+5 minutes. The main forecast uses only Open-Meteo ECMWF and ICON, with no
+automatic switch to another provider.
 """
 import json
 import math
@@ -102,7 +101,7 @@ def _weather_ar(code):
     return "متغير"
 
 
-def _open_meteo(lat, lon, altitude, model="best_match"):
+def _open_meteo(lat, lon, altitude, model="best_match", profile=None):
     params = {
         "latitude": lat, "longitude": lon,
         "timezone": "Asia/Amman", "forecast_days": 7,
@@ -123,6 +122,14 @@ def _open_meteo(lat, lon, altitude, model="best_match"):
             "precipitation_probability_max", "wind_speed_10m_max"
         ]),
     }
+    if profile == "temperature":
+        params["current"] = "temperature_2m"
+        params["hourly"] = "temperature_2m,precipitation,weather_code"
+        params["daily"] = "temperature_2m_max,temperature_2m_min,precipitation_sum,weather_code"
+    elif profile == "rain_humidity":
+        params["current"] = "relative_humidity_2m"
+        params["hourly"] = "precipitation_probability"
+        params["daily"] = "precipitation_probability_max"
     if model != "best_match":
         params["models"] = model
     return _get_json("https://api.open-meteo.com/v1/forecast", params)
@@ -283,72 +290,38 @@ def _get_weather_locked(area="عمّان", force=False):
             return result
 
     lat, lon, altitude = AREAS[area]
+    # Keep the user-selected models fixed: ECMWF for temperature, ICON
+    # for humidity and precipitation probability. Do not silently substitute.
     errors = []
-    result = None
     try:
-        payload = _open_meteo(lat, lon, altitude, "ecmwf_ifs")
+        payload = _open_meteo(lat, lon, altitude, "ecmwf_ifs", profile="temperature")
         result = _from_open_meteo(payload, area, "Open-Meteo ECMWF")
         result["fallback"] = False
+        icon = _from_open_meteo(
+            _open_meteo(lat, lon, altitude, "icon_global", profile="rain_humidity"), area, "Open-Meteo ICON"
+        )
+        result["current"]["humidity"] = icon["current"].get("humidity")
+        result["humidity_source"] = "ICON"
+        icon_days = {d["date"]: d for d in icon["days"]}
+        for day in result["days"]:
+            other = icon_days.get(day["date"], {})
+            day["rain_prob"] = other.get("rain_prob")
+            day["rain_source"] = "ICON"
+        # Match hourly precipitation probabilities by local forecast time too.
+        icon_hours = {h["time"]: h for h in icon["hours"]}
+        for hour in result["hours"]:
+            hour["rain_prob"] = icon_hours.get(hour["time"], {}).get("rain_prob")
+        today = result.get("today") or {}
+        if today.get("date") != datetime.now(TZ).date().isoformat():
+            raise ValueError("لا توجد توقعات لهذا اليوم بتوقيت عمّان")
+        if any(value is None for value in (
+            result["current"].get("temp"), today.get("max"), today.get("min"),
+            today.get("rain_prob"), result["current"].get("humidity"),
+        )):
+            raise ValueError("بعض قيم ECMWF أو ICON غير متاحة حالياً")
     except Exception as exc:
-        errors.append("Open-Meteo: " + str(exc)[:180])
-        log.warning("Open-Meteo failed for %s: %s", area, exc)
-
-    if result is None:
-        try:
-            payload = _open_meteo(lat, lon, altitude, "best_match")
-            result = _from_open_meteo(payload, area, "Open-Meteo Best Match")
-            result["fallback"] = True
-        except Exception as exc:
-            errors.append("Best Match: " + str(exc)[:180])
-
-    if result is None:
-        try:
-            if not USER_AGENT or not (
-                "@" in USER_AGENT or "http://" in USER_AGENT or "https://" in USER_AGENT
-            ):
-                raise RuntimeError(
-                    "يجب أن يحتوي WEATHER_USER_AGENT على بريد تواصل أو رابط تعريفي صالح"
-                )
-            _session.headers.update({"User-Agent": USER_AGENT})
-            url = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
-            payload = _get_json(
-                url,
-                {"lat": round(lat, 4), "lon": round(lon, 4), "altitude": int(altitude)},
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json",
-                },
-            )
-            result = _from_metno(payload, area)
-        except Exception as exc:
-            errors.append("MET Norway: " + str(exc)[:180])
-            log.warning("MET Norway failed for %s: %s", area, exc)
-
-    if result is None:
-        with _cache_lock:
-            cached = _cache.get(area)
-        if cached:
-            result = dict(cached["data"])
-            result["stale"] = True
-            result["errors"] = errors
-            return result
-        raise RuntimeError("تعذّر جلب الطقس من جميع المصادر: " + " | ".join(errors))
-
-    if result.get("source") == "Open-Meteo ECMWF":
-        try:
-            icon = _from_open_meteo(_open_meteo(lat, lon, altitude, "icon_global"), area, "Open-Meteo ICON")
-            humidity = icon["current"].get("humidity")
-            if humidity is not None:
-                result["current"]["humidity"] = humidity
-                result["humidity_source"] = "ICON"
-            icon_days = {d["date"]: d for d in icon["days"]}
-            for day in result["days"]:
-                other = icon_days.get(day["date"], {})
-                if other.get("rain_prob") is not None:
-                    day["rain_prob"] = other["rain_prob"]
-                    day["rain_source"] = "ICON"
-        except Exception as exc:
-            errors.append("ICON: " + str(exc)[:180])
+        log.warning("Selected Open-Meteo models unavailable for %s: %s", area, exc)
+        raise RuntimeError("تعذر جلب ECMWF وICON من Open-Meteo: " + str(exc)[:200]) from exc
     result["errors"] = errors
     result["cache"] = False
     with _cache_lock:
