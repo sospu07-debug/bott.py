@@ -1844,8 +1844,9 @@ async def send_csv(update, context, date_filter, filename):
 
 from binance_wallet import get_preference, set_preference
 
-def main_keyboard(user_id=None):
-    en = user_id is not None and get_preference(user_id, "language", "ar") == "en"
+def main_keyboard(user_id=None, en=None):
+    if en is None:
+        en = user_id is not None and get_preference(user_id, "language", "ar") == "en"
     entries = [
         ("فلوس", "Money", "menu_money"),
         ("ملاحظات", "Notes", "menu_notes"),
@@ -1945,8 +1946,8 @@ async def welcome_input(update, context, photo=False):
         field, value = "photo_file_id", message.photo[-1].file_id
     else:
         value = (message.text or "").strip()
-        if not value or len(value.encode("utf-16-le")) // 2 > 4096:
-            await message.reply_text(welcome_label(uid, "أرسل نصاً غير فارغ لا يتجاوز 4096 حرفاً.", "Send non-empty text of at most 4096 characters."))
+        if not value or len(value.encode("utf-16-le")) // 2 > 1024:
+            await message.reply_text(welcome_label(uid, "أرسل نصاً غير فارغ لا يتجاوز 1024 حرفاً ليظهر مع الصورة.", "Send non-empty text of at most 1024 characters to fit the photo caption."))
             return WELCOME_TEXT
         field = "welcome_text"
     try:
@@ -1955,6 +1956,7 @@ async def welcome_input(update, context, photo=False):
         traceback.print_exc()
         await message.reply_text(welcome_label(uid, "تعذر الحفظ، حاول مرة أخرى.", "Could not save. Please try again."))
         return WELCOME_PHOTO if photo else WELCOME_TEXT
+    context.user_data.pop("main_welcome", None)
     description, keyboard = await welcome_panel(uid)
     await message.reply_text(welcome_label(uid, "تم الحفظ.\n\n", "Saved.\n\n") + description, reply_markup=keyboard)
     return ConversationHandler.END
@@ -1968,25 +1970,63 @@ async def welcome_photo_input(update, context):
     return await welcome_input(update, context, photo=True)
 
 
-async def send_welcome(message, uid):
-    try:
-        enabled, text, photo = await asyncio.to_thread(get_welcome_settings, uid)
-    except Exception:
-        traceback.print_exc()
-        return
-    if not enabled:
-        return
-    if photo:
+async def cached_main_settings(context, uid):
+    # Preferences are persisted in the database. Keep a per-user in-memory
+    # copy for navigation, invalidated immediately after settings changes.
+    data = context.user_data
+    if "main_language" not in data:
+        data["main_language"] = await asyncio.to_thread(get_preference, uid, "language", "ar")
+    if "main_welcome" not in data:
         try:
-            if text and len(text.encode("utf-16-le")) // 2 <= 1024:
-                await message.reply_photo(photo=photo, caption=text)
-                return
-            await message.reply_photo(photo=photo)
+            data["main_welcome"] = await asyncio.to_thread(get_welcome_settings, uid)
         except Exception:
-            # Keep the main menu accessible even if Telegram rejects a saved photo.
             traceback.print_exc()
-    if text:
-        await message.reply_text(text)
+    return data["main_language"] == "en", data.get("main_welcome", (False, "", ""))
+
+
+def welcome_caption(text):
+    if len(text.encode("utf-16-le")) // 2 <= 1024:
+        return text
+    # Older saved texts may exceed Telegram's photo caption limit.
+    return text.encode("utf-16-le")[:2046].decode("utf-16-le", errors="ignore") + "…"
+
+
+async def show_main(message, context, uid, replace=False):
+    en, (enabled, text, photo) = await cached_main_settings(context, uid)
+    markup = main_keyboard(en=en)
+    title = "Main Menu" if en else "القائمة الرئيسية"
+    caption = welcome_caption(text) if enabled and text else None
+    text = text if enabled and text else title
+    if enabled and photo:
+        try:
+            await message.reply_photo(photo=photo, caption=caption, reply_markup=markup)
+        except Exception:
+            traceback.print_exc()
+        else:
+            if replace:
+                await remove_old_menu(message)
+            return
+    if replace and not message.photo:
+        from telegram.error import BadRequest
+        try:
+            await message.edit_text(text, reply_markup=markup)
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+    else:
+        await message.reply_text(text, reply_markup=markup)
+        if replace:
+            await remove_old_menu(message)
+
+
+async def remove_old_menu(message):
+    try:
+        await message.delete()
+    except Exception:
+        try:
+            await message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            traceback.print_exc()
 
 
 async def exercises_menu(query, user_id):
@@ -2039,14 +2079,7 @@ async def _weather_area_picker(query):
 async def start(update, context):
     uid = update.effective_user.id
     await _stop_habit_live(uid)
-    try:
-        await send_welcome(update.message, uid)
-    except Exception:
-        traceback.print_exc()
-    await update.message.reply_text(
-        main_title(uid),
-        reply_markup=main_keyboard(uid)
-    )
+    await show_main(update.message, context, uid)
     return ConversationHandler.END
 
 
@@ -2082,7 +2115,6 @@ def _wallet_distribution(balances, rate):
 
 async def money_menu(update, context):
     query = update.callback_query
-    await query.answer()
     user_id = update.effective_user.id
     kb = [
         [
@@ -2118,7 +2150,6 @@ async def money_menu(update, context):
 
 async def notes_menu(update, context):
     query = update.callback_query
-    await query.answer()
 
     kb = [
         [InlineKeyboardButton("إضافة ملاحظة", callback_data="note_add")],
@@ -2134,7 +2165,6 @@ async def notes_menu(update, context):
 
 async def prayer_menu(update, context):
     query = update.callback_query
-    await query.answer()
 
     user_id = update.effective_user.id
     today = now_amman().strftime("%Y-%m-%d")
@@ -2189,7 +2219,6 @@ async def habits_menu(update, context):
 
 async def commitment_menu(update, context, kind):
     query = update.callback_query
-    await query.answer()
     title = "الالتزام" if kind == "commit" else "ترك"
     add_label = "إضافة التزام" if kind == "commit" else "إضافة شيء لتركه"
     list_label = "الالتزامات المضافة" if kind == "commit" else "الأشياء المضافة للترك"
@@ -2423,7 +2452,6 @@ async def show_habit_detail(query, user_id, habit_id):
 
 async def body_menu(update, context):
     query = update.callback_query
-    await query.answer()
 
     user_id = update.effective_user.id
     today = get_today_body(user_id)
@@ -2728,16 +2756,12 @@ async def category_selected(update, context):
     await _stop_habit_live(update.effective_user.id)
     query = update.callback_query
     await query.answer()
+    if query.data == "back_main":
+        await show_main(query.message, context, update.effective_user.id, replace=True)
+        return ConversationHandler.END
     if query.message and query.message.photo:
         from telegram import CallbackQuery
         old = query.message
-        if query.data == "back_main":
-            await old.reply_text(main_title(update.effective_user.id), reply_markup=main_keyboard(update.effective_user.id))
-            try:
-                await old.delete()
-            except Exception:
-                await old.edit_reply_markup(reply_markup=None)
-            return ConversationHandler.END
         new = await old.reply_text("جاري فتح القائمة...")
         replacement = CallbackQuery(id=query.id, from_user=query.from_user,
                                     chat_instance=query.chat_instance, message=new,
@@ -2769,6 +2793,8 @@ async def category_selected(update, context):
                     await asyncio.to_thread(save_welcome_setting, uid, "welcome_text", "")
                 elif data == "settings_welcome_clear_photo":
                     await asyncio.to_thread(save_welcome_setting, uid, "photo_file_id", "")
+                if data in ("settings_welcome_toggle", "settings_welcome_clear_text", "settings_welcome_clear_photo"):
+                    context.user_data.pop("main_welcome", None)
                 description, keyboard = await welcome_panel(uid)
                 await query.edit_message_text(description, reply_markup=keyboard)
             except Exception as exc:
@@ -2777,7 +2803,8 @@ async def category_selected(update, context):
                     await query.message.reply_text(welcome_label(uid, "تعذر تحديث إعدادات الترحيب. حاول مرة أخرى.", "Could not update welcome settings. Please try again."))
             return ConversationHandler.END
         if data in ("settings_ar","settings_en"):
-            set_preference(uid,"language",data[-2:])
+            await asyncio.to_thread(set_preference, uid, "language", data[-2:])
+            context.user_data["main_language"] = data[-2:]
         elif data == "settings_toggle":
             set_preference(uid,"reminders","off" if get_preference(uid,"reminders","on")=="on" else "on")
         try:
@@ -3076,13 +3103,6 @@ async def category_selected(update, context):
                 [InlineKeyboardButton("تسجيل أداء جديد", callback_data="exercise_log_" + str(exercise_id))],
                 [InlineKeyboardButton("رجوع للتمرين", callback_data="exercise_view_" + str(exercise_id))]
             ])
-        )
-        return ConversationHandler.END
-
-    if data == "back_main":
-        await query.edit_message_text(
-            main_title(update.effective_user.id),
-            reply_markup=main_keyboard(update.effective_user.id)
         )
         return ConversationHandler.END
 
@@ -4918,31 +4938,6 @@ def main():
     conv = ConversationHandler(
         entry_points=[
             CommandHandler("start", start),
-
-            CallbackQueryHandler(
-                money_menu,
-                pattern="^menu_money$"
-            ),
-
-            CallbackQueryHandler(
-                notes_menu,
-                pattern="^menu_notes$"
-            ),
-
-            CallbackQueryHandler(
-                prayer_menu,
-                pattern="^menu_prayer$"
-            ),
-
-            CallbackQueryHandler(
-                habits_menu,
-                pattern="^menu_habits$"
-            ),
-
-            CallbackQueryHandler(
-                body_menu,
-                pattern="^menu_body$"
-            ),
 
             CallbackQueryHandler(handle_numeric_keypad, pattern="^numpad_"),
             CallbackQueryHandler(category_selected),
